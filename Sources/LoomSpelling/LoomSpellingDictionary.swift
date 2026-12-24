@@ -18,7 +18,7 @@ public final class LoomSpellingDictionary: Sendable {
         while at < source.count { at = Self.add(source, at, &rules, &words, &word) + 1 }
         flags = SpellingFlagTable(rules.sets)
         rules.sets = SpellingFlagSets()
-        (self.rules, self.words) = (rules, SpellingWords(words))
+        (self.rules, self.words) = (rules, SpellingWords(words, letters: rules.letters, flags: flags))
     }
 
     private static func add(_ source: [UInt8], _ start: Int, _ rules: inout SpellingRules, _ words: inout SpellingWordList, _ word: inout [UInt16]) -> Int {

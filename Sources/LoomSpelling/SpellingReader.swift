@@ -38,8 +38,14 @@ final class SpellingReader {
     }
 
     func look(_ word: [UInt16], capitals: Bool = false) -> (answer: Answer, reading: Reading?) {
+        look(word, hash: SpellingHash(word, word.indices), capitals: capitals)
+    }
+
+    func look(_ word: [UInt16], hash: SpellingHash, capitals: Bool = false) -> (answer: Answer, reading: Reading?) {
         var search = Look(dictionary: dictionary, capitals: capitals)
-        each(word, word.indices, &search)
+        var left = left
+        _ = dictionary.each(word, word.indices, hash: hash, &left, &search)
+        self.left = left
         return search.reading.map { (.known, $0) } ?? (search.isForbidden ? .forbidden : .unknown, nil)
     }
 

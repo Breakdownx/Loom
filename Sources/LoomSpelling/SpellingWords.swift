@@ -15,30 +15,76 @@ struct SpellingWordList {
 final class SpellingWords: Sendable {
     private static let homonyms = 64
 
-    private let letters: [UInt16]
-    private let ends: [UInt32]
+    let letters: [UInt16]
+    let ends: [UInt32]
+    let simBuckets: [Int]
+    let simLetters: [UInt64]
+    let simBigrams: [UInt64]
+    let simWords: [UInt32]
     private let sets: [UInt32]
     private let table: [UInt32]
     private let marks: [UInt8]
 
-    init(_ list: SpellingWordList) {
-        let letters = Self.trimmed(list.letters), ends = Self.trimmed(list.ends), count = list.sets.count
+    static func bigramBit(_ first: UInt16, _ second: UInt16) -> UInt64 {
+        1 &<< UInt64((first &* 29 &+ second) & 63)
+    }
+
+    init(_ list: SpellingWordList, letters casing: SpellingLetters = .usual, flags: SpellingFlagTable? = nil) {
+        let letters = Self.trimmed(list.letters), ends = Self.trimmed(list.ends), sets = Self.trimmed(list.sets), count = sets.count
         var size = 16
         while size < count * 3 / 2 { size *= 2 }
         var table = Array(repeating: UInt32(0), count: size), marks = Array(repeating: UInt8(0), count: size)
+        var rawLetters = Array(repeating: UInt64(0), count: count)
+        var rawBigrams = Array(repeating: UInt64(0), count: count)
+        var maxLen = 0
         for word in 0 ..< count {
-            let range = Int(ends[word]) ..< Int(ends[word + 1])
-            let hash = SpellingHash(letters, range), mark = hash.mark
+            let length = Int(ends[word + 1] - ends[word])
+            if length > maxLen { maxLen = length }
+        }
+        var bucketCounts = Array(repeating: 0, count: maxLen + 1)
+        for word in 0 ..< count {
+            let start = Int(ends[word]), end = Int(ends[word + 1]), length = end - start
+            var hash = SpellingHash(), lmask: UInt64 = 0, bmask: UInt64 = 0, prev: UInt16 = 0
+            for at in start ..< end {
+                let raw = letters[at]
+                hash.add(raw)
+                let low = casing.lower(raw)
+                lmask |= 1 &<< UInt64(low & 63)
+                if at > start { bmask |= Self.bigramBit(prev, low) }
+                prev = low
+            }
+            rawLetters[word] = lmask
+            rawBigrams[word] = bmask
+            if !(flags?.contains(sets[word], SpellingFlagSets.hidden) ?? false) {
+                bucketCounts[length] += 1
+            }
+            let mark = hash.mark
             var slot = hash.slot & (size - 1), same = 0
             while marks[slot] != 0 {
                 let other = Int(table[slot])
-                if marks[slot] == mark, letters[Int(ends[other]) ..< Int(ends[other + 1])] == letters[range] { same += 1 }
+                if marks[slot] == mark, letters[Int(ends[other]) ..< Int(ends[other + 1])] == letters[start ..< end] { same += 1 }
                 if same >= Self.homonyms { break }
                 slot = (slot + 1) & (size - 1)
             }
             if same < Self.homonyms { (table[slot], marks[slot]) = (UInt32(word), mark) }
         }
-        (self.letters, self.ends, sets, self.table, self.marks) = (letters, ends, Self.trimmed(list.sets), table, marks)
+        var simBuckets = Array(repeating: 0, count: maxLen + 2)
+        for len in 0 ... maxLen { simBuckets[len + 1] = simBuckets[len] + bucketCounts[len] }
+        let simCount = simBuckets[maxLen + 1]
+        var cursor = simBuckets
+        var simLetters = Array(repeating: UInt64(0), count: simCount)
+        var simBigrams = Array(repeating: UInt64(0), count: simCount)
+        var simWords = Array(repeating: UInt32(0), count: simCount)
+        for word in 0 ..< count {
+            let length = Int(ends[word + 1] - ends[word])
+            guard length <= maxLen, !(flags?.contains(sets[word], SpellingFlagSets.hidden) ?? false) else { continue }
+            let pos = cursor[length]
+            cursor[length] = pos + 1
+            simLetters[pos] = rawLetters[word]
+            simBigrams[pos] = rawBigrams[word]
+            simWords[pos] = UInt32(word)
+        }
+        (self.letters, self.ends, self.simBuckets, self.simLetters, self.simBigrams, self.simWords, self.sets, self.table, self.marks) = (letters, ends, simBuckets, simLetters, simBigrams, simWords, sets, table, marks)
     }
 
     private static func trimmed<Element>(_ array: [Element]) -> [Element] {

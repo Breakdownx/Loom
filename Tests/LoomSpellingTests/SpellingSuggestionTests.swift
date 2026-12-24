@@ -59,4 +59,12 @@ final class SpellingSuggestionTests: XCTestCase {
         XCTAssertEqual(dictionary.suggestions(for: "wrold", limit: 1), ["world"])
         XCTAssertEqual(dictionary.suggestions(for: ""), [])
     }
+
+    func testAllEditKindsAndLargeTryAlphabetFindExpectedWords() throws {
+        let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-'"
+        let affixes = "SET UTF-8\nTRY \(alphabet)\nKEY qwertyuiop|asdfghjkl|zxcvbnm\nPFX U Y 1\nPFX U 0 un .\nSFX S Y 1\nSFX S 0 s .\n"
+        let words = "6\nplanet/S\ncreate/US\nsignal/S\nstream/S\nbridge/S\ngarden/S\n"
+        let dictionary = try SpellingSamples.dictionary(affixes, words)
+        first(dictionary, [("planat", "planet"), ("plnet", "planet"), ("plannet", "planet"), ("palnet", "planet"), ("lanetp", "planet"), ("uncreats", "uncreates"), ("brdiges", "bridges")])
+    }
 }

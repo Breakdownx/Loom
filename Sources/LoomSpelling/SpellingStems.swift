@@ -4,8 +4,11 @@ protocol SpellingSearch {
 
 extension LoomSpellingDictionary {
     func each(_ word: [UInt16], _ range: Range<Int>, _ left: inout Int, _ search: inout some SpellingSearch) -> Bool {
+        each(word, range, hash: SpellingHash(word, range), &left, &search)
+    }
+
+    func each(_ word: [UInt16], _ range: Range<Int>, hash: SpellingHash, _ left: inout Int, _ search: inout some SpellingSearch) -> Bool {
         guard spend(1 + range.count / 8, &left) else { return false }
-        let hash = SpellingHash(word, range)
         var steps = 0
         while let plain = words.next(hash, &steps, word, range, [], 0 ..< 0) {
             if search.take(SpellingReader.Reading(word: plain)) { return true }

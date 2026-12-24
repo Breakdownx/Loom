@@ -171,15 +171,39 @@ final class SpellingAffixTree: Sendable {
     }
 
     func added(_ affix: Int, atEndOf word: [UInt16]) -> [UInt16]? {
-        let strip = letters[affixes[affix].strip], rest = word.dropLast(strip.count)
-        guard rest.count + strip.count == word.count, word[rest.endIndex...] == strip, holds(affix, atEndOf: word, rest.indices) else { return nil }
-        return Array(rest) + letters[affixes[affix].add]
+        var result: [UInt16] = []
+        return appendAdded(affix, atEndOf: word, into: &result) ? result : nil
     }
 
     func added(_ affix: Int, atStartOf word: [UInt16]) -> [UInt16]? {
-        let strip = letters[affixes[affix].strip], rest = word.dropFirst(strip.count)
-        guard rest.count + strip.count == word.count, word[..<rest.startIndex] == strip, holds(affix, atStartOf: word, rest.indices) else { return nil }
-        return Array(letters[affixes[affix].add]) + rest
+        var result: [UInt16] = []
+        return appendAdded(affix, atStartOf: word, into: &result) ? result : nil
+    }
+
+    func appendAdded(_ affix: Int, atEndOf word: [UInt16], into result: inout [UInt16]) -> Bool {
+        let stripRange = affixes[affix].strip, stripCount = stripRange.count, restCount = word.count - stripCount
+        guard restCount >= 0 else { return false }
+        for offset in 0 ..< stripCount where word[restCount + offset] != letters[stripRange.lowerBound + offset] { return false }
+        guard holds(affix, atEndOf: word, 0 ..< restCount) else { return false }
+        let addRange = affixes[affix].add
+        result.removeAll(keepingCapacity: true)
+        result.reserveCapacity(restCount + addRange.count)
+        for at in 0 ..< restCount { result.append(word[at]) }
+        for at in addRange { result.append(letters[at]) }
+        return true
+    }
+
+    func appendAdded(_ affix: Int, atStartOf word: [UInt16], into result: inout [UInt16]) -> Bool {
+        let stripRange = affixes[affix].strip, stripCount = stripRange.count
+        guard stripCount <= word.count else { return false }
+        for offset in 0 ..< stripCount where word[offset] != letters[stripRange.lowerBound + offset] { return false }
+        guard holds(affix, atStartOf: word, stripCount ..< word.count) else { return false }
+        let addRange = affixes[affix].add
+        result.removeAll(keepingCapacity: true)
+        result.reserveCapacity(addRange.count + word.count - stripCount)
+        for at in addRange { result.append(letters[at]) }
+        for at in stripCount ..< word.count { result.append(word[at]) }
+        return true
     }
 }
 
@@ -187,6 +211,7 @@ struct SpellingLinks: Sendable {
     private var keys: [UInt64] = Array(repeating: 0, count: 64)
     private var nodes: [Int] = Array(repeating: 0, count: 64)
     private var count = 0
+    private var rootMask: UInt64 = 0
     private let factor = UInt64.random(in: 0 ... .max) | 1
 
     private static func key(_ node: Int, _ letter: UInt16) -> UInt64 { UInt64(node) << 16 | UInt64(letter) }
@@ -194,6 +219,7 @@ struct SpellingLinks: Sendable {
     private func slot(_ key: UInt64) -> Int { Int(truncatingIfNeeded: (key &* factor) >> 32) & (keys.count - 1) }
 
     func node(after node: Int, _ letter: UInt16) -> Int? {
+        if node == 0, rootMask & (1 &<< UInt64(letter & 63)) == 0 { return nil }
         let key = Self.key(node, letter)
         var at = slot(key)
         while nodes[at] != 0 {
@@ -204,6 +230,7 @@ struct SpellingLinks: Sendable {
     }
 
     mutating func insert(_ next: Int, after node: Int, _ letter: UInt16) {
+        if node == 0 { rootMask |= 1 &<< UInt64(letter & 63) }
         if count * 2 >= keys.count { grow() }
         put(next, Self.key(node, letter))
         count += 1

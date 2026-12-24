@@ -6,6 +6,8 @@ struct SpellingHash {
 
     init() {}
 
+    init(value: UInt64) { self.value = value }
+
     init(_ word: [UInt16], _ range: Range<Int>) { for at in range { add(word[at]) } }
 
     var slot: Int { Int(truncatingIfNeeded: value >> 32) }

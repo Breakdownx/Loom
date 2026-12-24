@@ -140,4 +140,25 @@ final class SpellingSimilarityTests: XCTestCase {
         }
         XCTAssertGreaterThan(reached, 6)
     }
+
+    func testRepeatedBigramsCrossLengthTiesAndEdgeLengthsMatchSimple() throws {
+        var list: [String] = []
+        let bases = ["ababab", "bababa", "banana", "anana", "aaaaaa", "aaaaaaa", "aaabaa", "ababa", "baban", "nanana"]
+        for i in 0 ..< 220 {
+            let base = bases[i % bases.count]
+            let tail = String(repeating: i % 2 == 0 ? "a" : "b", count: i % 4)
+            list.append(i % 7 == 0 ? base.uppercased() + tail : base + tail)
+        }
+        let dictionary = try SpellingSamples.dictionary("SET UTF-8\n", "\(list.count)\n\(list.joined(separator: "\n"))\n")
+        for query in ["", "a", "ab", "ababab", "banana", "aaaaaa", "bababan", "abxaba", String((0 ..< 70).map { Character(UnicodeScalar(0x61 + ($0 % 26))!) })] {
+            let wanted = dictionary.rules.letters.lower(Array(query.utf16))
+            let simple = Simple(rules: dictionary.rules, words: dictionary.words, flags: dictionary.flags, wanted: wanted)
+            let similar = SpellingSimilarity(dictionary, wanted)
+            XCTAssertEqual(similar.nearest(8, unlike: []), simple.nearest(8, unlike: []).words, query)
+        }
+        let many = String((0 ..< 70).map { Character(UnicodeScalar(0x410 + $0)!) })
+        let wideDict = try SpellingSamples.dictionary("SET UTF-8\n", "3\n\(many)\n\(String(many.dropLast()))\nAbCdEf\n")
+        let wideWanted = wideDict.rules.letters.lower(Array(many.utf16))
+        XCTAssertEqual(SpellingSimilarity(wideDict, wideWanted).nearest(4, unlike: []), Simple(rules: wideDict.rules, words: wideDict.words, flags: wideDict.flags, wanted: wideWanted).nearest(4, unlike: []).words)
+    }
 }
