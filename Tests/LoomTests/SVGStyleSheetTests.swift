@@ -174,4 +174,59 @@ final class SVGStyleSheetTests: XCTestCase {
         }
         XCTAssertEqual(try compile(rules, body).nodes.count, 1_500)
     }
+
+    func testIndexedStyleSheetMatchesLinearEvaluationOnGeneratedSVGs() throws {
+        let limits = VectorLimits.app
+        let colors = ["#112233", "#445566", "#778899", "#aa3344", "#229955", "#cc7711"]
+        for seed in 0 ..< 24 {
+            var css = ":root { fill: \(colors[seed % colors.count]); } "
+            css += "* { stroke-width: \(1 + seed % 3); } "
+            css += "rect { fill: \(colors[(seed + 1) % colors.count]); } "
+            css += "path[d] { stroke: \(colors[(seed + 2) % colors.count]); } "
+            css += "path[d='M0 0L4 4'] { fill-opacity: 0.75; } "
+            css += ".c\(seed % 4) { fill: \(colors[(seed + 3) % colors.count]); fill: \(colors[(seed + 4) % colors.count]); } "
+            css += ".g\(seed % 3) > .c\((seed + 1) % 4) { stroke: \(colors[(seed + 5) % colors.count]) !important; opacity: 0.8; } "
+            css += ".g\(seed % 3) #n\(seed % 5) { fill: \(colors[(seed + 2) % colors.count]) !important; } "
+            css += "#n\((seed + 1) % 5) { stroke-opacity: 0.5; } "
+            var body = ""
+            for k in 0 ..< 8 {
+                let grp = "g\((seed + k) % 3)"
+                let cls = k % 3 == 0 ? "c\(k % 4)" : (k % 3 == 1 ? "c\(k % 4) c\((k + 1) % 4) c\(k % 4)" : "")
+                let idAttr = k < 5 ? " id='n\(k)'" : ""
+                let clsAttr = cls.isEmpty ? "" : " class='\(cls)'"
+                let inlineAttr = k % 2 == 0 ? " style='stroke: #010203; opacity: 0.9 \(k % 4 == 0 ? "!important" : "")'" : ""
+                if k % 2 == 0 {
+                    body += "<g class='\(grp)'><rect\(idAttr)\(clsAttr)\(inlineAttr) x='\(k)' y='0' width='3' height='3' rx='2'/></g>"
+                } else {
+                    let d = k == 1 ? "M0 0L4 4" : "M\(k) 0 L\(k + 2) 4 Z"
+                    body += "<g class='\(grp)'><path\(idAttr)\(clsAttr)\(inlineAttr) d='\(d)'/></g>"
+                }
+            }
+            let svg = "<svg viewBox='0 0 24 24'><style>\(css)</style>\(body)</svg>"
+            let bytes = Array(svg.utf8)
+
+            func run(indexed: Bool) throws -> (UInt64, [UInt8], [String]) {
+                var reader = XMLReader(bytes: bytes, maxElements: limits.maxNodes * 4 + 64, maxDepth: limits.maxDepth + 16, maxBytes: limits.maxSourceBytes)
+                let root = try reader.parse()
+                var sheet = SVGStyleSheet(maximumSteps: limits.maxNodes * 64)
+                func collectStyles(_ e: XMLElement) {
+                    if e.name == "style" { sheet.add(e) }
+                    for child in e.children { collectStyles(child) }
+                }
+                collectStyles(root)
+                try sheet.apply(to: root, sourceBytes: bytes, indexed: indexed)
+                var builder = SVGBuilder(limits: limits, sourceBytes: bytes)
+                for message in sheet.warnings { builder.warn(message) }
+                try builder.build(root, hasIDs: reader.hasID, hasStyles: false)
+                let vector = LoomVector(builder.c)
+                return (vector.digest, vector.encoded(), builder.warnings)
+            }
+
+            let fast = try run(indexed: true)
+            let plain = try run(indexed: false)
+            XCTAssertEqual(fast.0, plain.0, "digest mismatch for seed \(seed)")
+            XCTAssertEqual(fast.1, plain.1, "encoded bytes mismatch for seed \(seed)")
+            XCTAssertEqual(fast.2, plain.2, "warnings mismatch for seed \(seed)")
+        }
+    }
 }

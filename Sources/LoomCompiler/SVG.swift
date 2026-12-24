@@ -24,10 +24,10 @@ public enum LoomSVG {
         var reader = XMLReader(bytes: bytes, maxElements: limits.maxNodes * 4 + 64, maxDepth: limits.maxDepth + 16, maxBytes: limits.maxSourceBytes)
         let root = try reader.parse()
         guard root.name == "svg" else { throw SVGError(message: "the root element is <\(root.name)>, not <svg>") }
-        var builder = SVGBuilder(limits: limits)
+        var builder = SVGBuilder(limits: limits, sourceBytes: bytes)
         builder.expandsPaints = expandsPaints
         do {
-            try builder.build(root)
+            try builder.build(root, hasIDs: reader.hasID, hasStyles: reader.hasStyle)
             try builder.checkSteps()
             if let problem = builder.c.validate(limits) { throw SVGError(message: problem) }
         } catch {
@@ -63,10 +63,14 @@ final class XMLElement {
     var children: [XMLElement] = []
     weak var parent: XMLElement?
     var text = ""
+    var rawDStart: Int32 = -1
+    var rawDEnd: Int32 = -1
 
-    init(name: String, attrs: SVGAttributes = SVGAttributes()) {
+    init(name: String, attrs: SVGAttributes = SVGAttributes(), rawDStart: Int32 = -1, rawDEnd: Int32 = -1) {
         self.name = name
         self.attrs = attrs
+        self.rawDStart = rawDStart
+        self.rawDEnd = rawDEnd
     }
 }
 
@@ -77,6 +81,8 @@ struct XMLReader {
     let maxBytes: Int
     var i = 0
     var elements = 0
+    var hasID = false
+    var hasStyle = false
     private var entities: [String: [UInt8]] = [:]
     private(set) var expandedBytes = 0
     private var entityDepth = 0
@@ -194,6 +200,8 @@ struct XMLReader {
                 i += 1
                 let n = try name()
                 var attrs = SVGAttributes()
+                var rawDStart: Int32 = -1
+                var rawDEnd: Int32 = -1
                 var closed = false
                 while true {
                     skipSpace()
@@ -201,7 +209,7 @@ struct XMLReader {
                     if bytes[i] == UInt8(ascii: ">") { i += 1; break }
                     if bytes[i] == UInt8(ascii: "/"), starts("/>") { i += 2; closed = true; break }
                     let key = try name(), known = SVGName.known[key]
-                    guard (known.map { attrs[$0] } ?? attrs.others[key]) == nil else { throw SVGError(message: "duplicate attribute \(key)") }
+                    guard (known.map { attrs[$0] } ?? attrs.others[key]) == nil && !(known == .d && rawDStart >= 0) else { throw SVGError(message: "duplicate attribute \(key)") }
                     skipSpace()
                     guard i < bytes.count, bytes[i] == UInt8(ascii: "=") else { throw SVGError(message: "unquoted attribute \(key)") }
                     i += 1
@@ -218,16 +226,28 @@ struct XMLReader {
                         i += 1
                     }
                     guard i < bytes.count else { throw SVGError(message: "unterminated attribute \(key)") }
-                    guard attrs.count < 256 else { throw SVGError(message: "too many attributes") }
-                    let value = isPlain ? String(decoding: bytes[start..<i], as: UTF8.self) : try decoded(XMLReader.normalizeSpace(bytes[start..<i]))
-                    if let known { attrs[known] = value } else { attrs.others[key] = value }
+                    guard attrs.count + (rawDStart >= 0 ? 1 : 0) < 256 else { throw SVGError(message: "too many attributes") }
+                    if known == .d, entityDepth == 0, isPlain {
+                        rawDStart = Int32(start)
+                        rawDEnd = Int32(i)
+                    } else {
+                        let value = isPlain ? String(decoding: bytes[start..<i], as: UTF8.self) : try decoded(XMLReader.normalizeSpace(bytes[start..<i]))
+                        if let known {
+                            attrs[known] = value
+                            if known == .id { hasID = true }
+                        } else {
+                            attrs.others[key] = value
+                        }
+                    }
                     i += 1
                 }
                 elements += 1
                 guard elements <= maxElements else { throw SVGError(message: "more than \(maxElements) elements") }
                 var namespaces = stack[stack.count - 1].namespaces
                 namespaces.apply(to: &attrs, isRoot: stack.count == 1)
-                let e = XMLElement(name: namespaces.local(n), attrs: attrs)
+                let localName = namespaces.local(n)
+                if localName == "style" { hasStyle = true }
+                let e = XMLElement(name: localName, attrs: attrs, rawDStart: rawDStart, rawDEnd: rawDEnd)
                 if let parent = stack.last?.element {
                     e.parent = parent
                     parent.children.append(e)
@@ -248,6 +268,8 @@ struct XMLReader {
         try inner.read(&stack)
         guard stack.count == opened else { throw SVGError(message: "an entity leaves an element open") }
         (elements, expandedBytes) = (inner.elements, inner.expandedBytes)
+        if inner.hasID { hasID = true }
+        if inner.hasStyle { hasStyle = true }
     }
 
     private mutating func readEntities(_ range: Range<Int>) {
@@ -539,9 +561,12 @@ struct SVGBuilder {
     let visitLimit: Int
     var visitBudget: Int
     var steps = 0
+    let sourceBytes: [UInt8]
+    var scanBuffer: [UInt8] = []
 
-    init(limits: VectorLimits) {
+    init(limits: VectorLimits, sourceBytes: [UInt8] = []) {
         self.limits = limits
+        self.sourceBytes = sourceBytes
         self.budget = limits.maxNodes
         let capped = min(max(limits.maxNodes, 0), Int.max / 4 - 16)
         self.visitLimit = capped * 4 + 64
@@ -566,13 +591,13 @@ struct SVGBuilder {
         }
         read(root)
         for message in sheet.warnings { warn(message) }
-        try sheet.apply(to: root)
+        try sheet.apply(to: root, sourceBytes: sourceBytes)
         steps += sheet.steps + sheet.copied >> 2
     }
 
-    mutating func build(_ root: XMLElement) throws {
-        collectIds(root)
-        try applyStyleSheets(root)
+    mutating func build(_ root: XMLElement, hasIDs: Bool = true, hasStyles: Bool = true) throws {
+        if hasIDs { collectIds(root) }
+        if hasStyles { try applyStyleSheets(root) }
         let own = props(root)
         if let raw = own[.fontSize], let size = SVGBuilder.resolveFontSize(raw, parent: fontSize) {
             (fontSize, rootFontSize) = (size, size)
@@ -615,25 +640,13 @@ struct SVGBuilder {
     }
 
     mutating func props(_ e: XMLElement) -> SVGAttributes {
-        steps += e.attrs.steps
+        let extraD = (e.rawDStart >= 0 && e.attrs[.d] == nil) ? (1 + Int(e.rawDEnd - e.rawDStart)) : 0
+        steps += e.attrs.stepsWithExtra(extraD)
         guard let style = e.attrs[.style], !style.isEmpty else { return e.attrs }
         var out = e.attrs
-        var important: Set<String> = []
-        let declarations = SVGStyleSheet.inlineDeclarations(SVGStyleSheet.withoutComments(Array(style.utf8)))
-        for decl in declarations {
-            guard let colon = decl.firstIndex(of: ":") else { continue }
-            let key = String(decl[..<colon]).trimmed(newlines: true).lowercased()
-            guard !key.isEmpty else { continue }
-            let (value, isImportant) = SVGStyleSheet.stripImportant(String(decl[decl.index(after: colon)...]).trimmed(newlines: true))
-            guard !SVGStyleSheet.paints.contains(key) || SVGStyleSheet.isPaint(value) else {
-                warn("unknown paint \(value.prefix(32))")
-                continue
-            }
-            for name in SVGStyleSheet.expandedNames(key) {
-                if isImportant { important.insert(name) } else if important.contains(name) { continue }
-                out[name] = value
-            }
-        }
+        var pendingWarnings: [String] = []
+        SVGStyleSheet.applyInlineStyle(style, buffer: &scanBuffer, into: &out) { pendingWarnings.append($0) }
+        for message in pendingWarnings { warn(message) }
         return out
     }
 
@@ -1896,7 +1909,11 @@ struct SVGBuilder {
         switch e.name {
         case "path":
             if let d = p[.d] {
-                if !path.parse(d, maxPoints: limits.maxPoints * 2 - path.points.count) { warn("path data has an error; drawn up to it") }
+                scanBuffer.removeAll(keepingCapacity: true)
+                scanBuffer.append(contentsOf: d.utf8)
+                if !path.parse(bytes: scanBuffer, range: 0..<scanBuffer.count, maxPoints: limits.maxPoints * 2 - path.points.count) { warn("path data has an error; drawn up to it") }
+            } else if e.rawDStart >= 0 {
+                if !path.parse(bytes: sourceBytes, range: Int(e.rawDStart)..<Int(e.rawDEnd), maxPoints: limits.maxPoints * 2 - path.points.count) { warn("path data has an error; drawn up to it") }
             }
         case "rect":
             let x = len(.x, 0) ?? 0, y = len(.y, 1) ?? 0
@@ -2009,75 +2026,157 @@ struct PathSink {
     }
 
     mutating func parse(_ d: String, maxPoints: Int) -> Bool {
-        var s = NumberScanner(d)
+        let bytes = Array(d.utf8)
+        return parse(bytes: bytes, range: 0..<bytes.count, maxPoints: maxPoints)
+    }
+
+    @inline(__always)
+    private static func skipSep(_ b: [UInt8], _ idx: inout Int, _ end: Int) {
+        while idx < end {
+            let c = b[idx]
+            if c == 0x20 || c == 0x2c || c == 0x09 || c == 0x0a || c == 0x0d { idx &+= 1 } else { break }
+        }
+    }
+
+    @inline(never)
+    private static func nextNum(_ b: [UInt8], _ idx: inout Int, _ end: Int) -> Double? {
+        skipSep(b, &idx, end)
+        return LoomNumberText.read(b, at: &idx, end: end)
+    }
+
+    mutating func parse(bytes b: [UInt8], range: Range<Int>, maxPoints: Int) -> Bool {
+        let count = range.upperBound - range.lowerBound
+        if count >= 32 {
+            let estPoints = min(maxPoints, count >> 1)
+            if points.capacity < points.count + estPoints { points.reserveCapacity(points.count + estPoints) }
+            let estVerbs = min(maxPoints >> 1, count >> 3)
+            if verbs.capacity < verbs.count + estVerbs { verbs.reserveCapacity(verbs.count + estVerbs) }
+        }
+        var pts = points
+        var vbs = verbs
+        points = []
+        verbs = []
+        var cx = x, cy = y, csx = sx, csy = sy
+        defer {
+            points = pts
+            verbs = vbs
+            x = cx; y = cy; sx = csx; sy = csy
+        }
+        var idx = range.lowerBound
+        let end = range.upperBound
         var command: UInt8 = 0
-        var lastCubic: (Double, Double)?
-        var lastQuad: (Double, Double)?
-        let start = points.count
+        var lastCubicX = 0.0, lastCubicY = 0.0, hasLastCubic = false
+        var lastQuadX = 0.0, lastQuadY = 0.0, hasLastQuad = false
+        let start = pts.count
         var opened = false
         while true {
-            s.skipSeparators()
-            if s.atEnd { return true }
-            guard points.count - start < maxPoints else { return false }
-            let save = s.i
-            if let l = s.letter() {
-                command = l
+            Self.skipSep(b, &idx, end)
+            if idx >= end { return true }
+            guard pts.count - start < maxPoints else { return false }
+            let ch = b[idx]
+            let lowered = ch | 0x20
+            if lowered >= 0x61 && lowered <= 0x7a && lowered != 0x65 {
+                command = ch
+                idx &+= 1
             } else {
-                s.i = save
-                guard command != 0, command | 0x20 != UInt8(ascii: "z") else { return false }
+                guard command != 0, (command | 0x20) != 0x7a else { return false }
             }
-            let rel = command >= UInt8(ascii: "a")
-            let ox = rel ? x : 0, oy = rel ? y : 0
+            let rel = command >= 0x61
+            let ox = rel ? cx : 0, oy = rel ? cy : 0
             let upper = command & ~0x20
-            if upper != UInt8(ascii: "M"), !opened {
-                if upper == UInt8(ascii: "Z") { continue }
+            if upper != 0x4d, !opened {
+                if upper == 0x5a { continue }
                 return false
             }
-            var nextCubic: (Double, Double)?
-            var nextQuad: (Double, Double)?
+            var nextHasCubic = false, nextCubicX = 0.0, nextCubicY = 0.0
+            var nextHasQuad = false, nextQuadX = 0.0, nextQuadY = 0.0
             switch upper {
-            case UInt8(ascii: "M"):
-                guard let a = s.number(), let b = s.number() else { return false }
-                move(ox + a, oy + b)
+            case 0x43:
+                guard let a = Self.nextNum(b, &idx, end), let b0 = Self.nextNum(b, &idx, end),
+                      let c1 = Self.nextNum(b, &idx, end), let d1 = Self.nextNum(b, &idx, end),
+                      let e = Self.nextNum(b, &idx, end), let f = Self.nextNum(b, &idx, end) else { return false }
+                let x2 = ox + c1, y2 = oy + d1
+                cx = ox + e; cy = oy + f
+                vbs.append(VectorVerb.cubic.rawValue)
+                pts.append(Float(ox + a)); pts.append(Float(oy + b0))
+                pts.append(Float(x2)); pts.append(Float(y2))
+                pts.append(Float(cx)); pts.append(Float(cy))
+                nextHasCubic = true; nextCubicX = x2; nextCubicY = y2
+            case 0x4c:
+                guard let a = Self.nextNum(b, &idx, end), let b0 = Self.nextNum(b, &idx, end) else { return false }
+                cx = ox + a; cy = oy + b0
+                vbs.append(VectorVerb.line.rawValue)
+                pts.append(Float(cx)); pts.append(Float(cy))
+            case 0x4d:
+                guard let a = Self.nextNum(b, &idx, end), let b0 = Self.nextNum(b, &idx, end) else { return false }
+                cx = ox + a; cy = oy + b0; csx = cx; csy = cy
+                vbs.append(VectorVerb.move.rawValue)
+                pts.append(Float(cx)); pts.append(Float(cy))
                 opened = true
-                command = rel ? UInt8(ascii: "l") : UInt8(ascii: "L")
-            case UInt8(ascii: "L"):
-                guard let a = s.number(), let b = s.number() else { return false }
-                line(ox + a, oy + b)
-            case UInt8(ascii: "H"):
-                guard let a = s.number() else { return false }
-                line(ox + a, y)
-            case UInt8(ascii: "V"):
-                guard let b = s.number() else { return false }
-                line(x, oy + b)
-            case UInt8(ascii: "C"):
-                guard let a = s.number(), let b = s.number(), let c1 = s.number(), let d1 = s.number(), let e = s.number(), let f = s.number() else { return false }
-                cubic(ox + a, oy + b, ox + c1, oy + d1, ox + e, oy + f)
-                nextCubic = (ox + c1, oy + d1)
-            case UInt8(ascii: "S"):
-                guard let c1 = s.number(), let d1 = s.number(), let e = s.number(), let f = s.number() else { return false }
-                let r = lastCubic.map { (2 * x - $0.0, 2 * y - $0.1) } ?? (x, y)
-                cubic(r.0, r.1, ox + c1, oy + d1, ox + e, oy + f)
-                nextCubic = (ox + c1, oy + d1)
-            case UInt8(ascii: "Q"):
-                guard let a = s.number(), let b = s.number(), let e = s.number(), let f = s.number() else { return false }
-                quad(ox + a, oy + b, ox + e, oy + f)
-                nextQuad = (ox + a, oy + b)
-            case UInt8(ascii: "T"):
-                guard let e = s.number(), let f = s.number() else { return false }
-                let r = lastQuad.map { (2 * x - $0.0, 2 * y - $0.1) } ?? (x, y)
-                quad(r.0, r.1, ox + e, oy + f)
-                nextQuad = r
-            case UInt8(ascii: "A"):
-                guard let rx = s.number(), let ry = s.number(), let phi = s.number(), let large = s.flag(), let sweep = s.flag(), let e = s.number(), let f = s.number() else { return false }
+                command = rel ? 0x6c : 0x4c
+            case 0x48:
+                guard let a = Self.nextNum(b, &idx, end) else { return false }
+                cx = ox + a
+                vbs.append(VectorVerb.line.rawValue)
+                pts.append(Float(cx)); pts.append(Float(cy))
+            case 0x56:
+                guard let b0 = Self.nextNum(b, &idx, end) else { return false }
+                cy = oy + b0
+                vbs.append(VectorVerb.line.rawValue)
+                pts.append(Float(cx)); pts.append(Float(cy))
+            case 0x53:
+                guard let c1 = Self.nextNum(b, &idx, end), let d1 = Self.nextNum(b, &idx, end),
+                      let e = Self.nextNum(b, &idx, end), let f = Self.nextNum(b, &idx, end) else { return false }
+                let rx = hasLastCubic ? 2 * cx - lastCubicX : cx
+                let ry = hasLastCubic ? 2 * cy - lastCubicY : cy
+                let x2 = ox + c1, y2 = oy + d1
+                cx = ox + e; cy = oy + f
+                vbs.append(VectorVerb.cubic.rawValue)
+                pts.append(Float(rx)); pts.append(Float(ry))
+                pts.append(Float(x2)); pts.append(Float(y2))
+                pts.append(Float(cx)); pts.append(Float(cy))
+                nextHasCubic = true; nextCubicX = x2; nextCubicY = y2
+            case 0x51:
+                guard let a = Self.nextNum(b, &idx, end), let b0 = Self.nextNum(b, &idx, end),
+                      let e = Self.nextNum(b, &idx, end), let f = Self.nextNum(b, &idx, end) else { return false }
+                let x1 = ox + a, y1 = oy + b0
+                cx = ox + e; cy = oy + f
+                vbs.append(VectorVerb.quad.rawValue)
+                pts.append(Float(x1)); pts.append(Float(y1))
+                pts.append(Float(cx)); pts.append(Float(cy))
+                nextHasQuad = true; nextQuadX = x1; nextQuadY = y1
+            case 0x54:
+                guard let e = Self.nextNum(b, &idx, end), let f = Self.nextNum(b, &idx, end) else { return false }
+                let rx = hasLastQuad ? 2 * cx - lastQuadX : cx
+                let ry = hasLastQuad ? 2 * cy - lastQuadY : cy
+                cx = ox + e; cy = oy + f
+                vbs.append(VectorVerb.quad.rawValue)
+                pts.append(Float(rx)); pts.append(Float(ry))
+                pts.append(Float(cx)); pts.append(Float(cy))
+                nextHasQuad = true; nextQuadX = rx; nextQuadY = ry
+            case 0x41:
+                guard let rx = Self.nextNum(b, &idx, end), let ry = Self.nextNum(b, &idx, end),
+                      let phi = Self.nextNum(b, &idx, end) else { return false }
+                Self.skipSep(b, &idx, end)
+                guard idx < end, b[idx] == 0x30 || b[idx] == 0x31 else { return false }
+                let large = b[idx] == 0x31; idx &+= 1
+                Self.skipSep(b, &idx, end)
+                guard idx < end, b[idx] == 0x30 || b[idx] == 0x31 else { return false }
+                let sweep = b[idx] == 0x31; idx &+= 1
+                guard let e = Self.nextNum(b, &idx, end), let f = Self.nextNum(b, &idx, end) else { return false }
+                points = pts; verbs = vbs; pts = []; vbs = []
+                x = cx; y = cy; sx = csx; sy = csy
                 arc(rx, ry, phi, large, sweep, ox + e, oy + f)
-            case UInt8(ascii: "Z"):
-                close()
+                pts = points; vbs = verbs; points = []; verbs = []
+                cx = x; cy = y; csx = sx; csy = sy
+            case 0x5a:
+                vbs.append(VectorVerb.close.rawValue)
+                cx = csx; cy = csy
             default:
                 return false
             }
-            lastCubic = nextCubic
-            lastQuad = nextQuad
+            hasLastCubic = nextHasCubic; lastCubicX = nextCubicX; lastCubicY = nextCubicY
+            hasLastQuad = nextHasQuad; lastQuadX = nextQuadX; lastQuadY = nextQuadY
         }
     }
 

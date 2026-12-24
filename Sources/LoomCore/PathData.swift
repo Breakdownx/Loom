@@ -218,43 +218,70 @@ private struct SVGPathScanner {
 }
 
 package enum LoomNumberText {
+    @inline(__always)
+    @inlinable
     package static func read(_ bytes: [UInt8], at index: inout Int) -> Double? {
-        func isDigit(_ k: Int) -> Bool { k < bytes.count && bytes[k] >= UInt8(ascii: "0") && bytes[k] <= UInt8(ascii: "9") }
+        read(bytes, at: &index, end: bytes.count)
+    }
+
+    @inline(__always)
+    @inlinable
+    package static func read(_ bytes: [UInt8], at index: inout Int, end limit: Int) -> Double? {
         let begin = index
         var k = index
-        if k < bytes.count, bytes[k] == UInt8(ascii: "-") || bytes[k] == UInt8(ascii: "+") { k += 1 }
-        var digits = 0
-        var significand: UInt64 = 0, scale: UInt64 = 1
-        while isDigit(k) {
-            significand = significand &* 10 &+ UInt64(bytes[k] - UInt8(ascii: "0"))
-            k += 1
-            digits += 1
+        var neg = false
+        if k < limit {
+            let c = bytes[k]
+            if c == 0x2d {
+                neg = true
+                k &+= 1
+            } else if c == 0x2b {
+                k &+= 1
+            }
         }
-        if k < bytes.count, bytes[k] == UInt8(ascii: ".") {
-            k += 1
-            while isDigit(k) {
-                significand = significand &* 10 &+ UInt64(bytes[k] - UInt8(ascii: "0"))
+        var digits = 0
+        var significand: UInt64 = 0
+        var scale: UInt64 = 1
+        while k < limit {
+            let d = bytes[k] &- 0x30
+            if d > 9 { break }
+            significand = significand &* 10 &+ UInt64(d)
+            k &+= 1
+            digits &+= 1
+        }
+        if k < limit, bytes[k] == 0x2e {
+            k &+= 1
+            while k < limit {
+                let d = bytes[k] &- 0x30
+                if d > 9 { break }
+                significand = significand &* 10 &+ UInt64(d)
                 scale = scale &* 10
-                k += 1
-                digits += 1
+                k &+= 1
+                digits &+= 1
             }
         }
         guard digits > 0 else { return nil }
         let end = k
-        if k < bytes.count, bytes[k] == UInt8(ascii: "e") || bytes[k] == UInt8(ascii: "E") {
-            var exponent = k + 1
-            if exponent < bytes.count, bytes[exponent] == UInt8(ascii: "-") || bytes[exponent] == UInt8(ascii: "+") { exponent += 1 }
-            if isDigit(exponent) {
-                k = exponent
-                while isDigit(k) { k += 1 }
+        if k < limit, (bytes[k] | 0x20) == 0x65 {
+            var exponent = k &+ 1
+            if exponent < limit, bytes[exponent] == 0x2d || bytes[exponent] == 0x2b { exponent &+= 1 }
+            if exponent < limit, (bytes[exponent] &- 0x30) <= 9 {
+                k = exponent &+ 1
+                while k < limit, (bytes[k] &- 0x30) <= 9 { k &+= 1 }
             }
         }
         index = k
         if k == end, digits <= 19, significand <= 1 << 53 {
-            let value = Double(significand) / Double(scale)
-            return bytes[begin] == UInt8(ascii: "-") ? -value : value
+            let value = scale == 1 ? Double(significand) : Double(significand) / Double(scale)
+            return neg ? -value : value
         }
-        guard let value = Double(String(decoding: bytes[begin..<k], as: UTF8.self)), value.isFinite else { return nil }
+        return readSlow(bytes, begin: begin, end: k)
+    }
+
+    @inline(never)
+    @usableFromInline
+    package static func readSlow(_ bytes: [UInt8], begin: Int, end: Int) -> Double? {
+        guard let value = Double(String(decoding: bytes[begin..<end], as: UTF8.self)), value.isFinite else { return nil }
         return value
     }
 }

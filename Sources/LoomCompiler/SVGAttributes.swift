@@ -5,10 +5,10 @@ enum SVGName: UInt64, CaseIterable {
     case color, fill, fillOpacity, fillRule, clipRule, clipPath, clipPathUnits, filter, mask, paintOrder, fontSize
     case stroke, strokeOpacity, strokeWidth, strokeLinecap, strokeLinejoin, strokeMiterlimit, strokeDasharray, strokeDashoffset
     case marker, markerStart, markerMid, markerEnd, d, pathLength, points, r, rx, ry, cx, cy, x1, y1, x2, y2, fx, fy, fr
-    case gradientUnits, gradientTransform, spreadMethod, offset, stopColor, stopOpacity
+    case gradientUnits, gradientTransform, spreadMethod, offset, stopColor, stopOpacity, className
 
     static let known: [String: SVGName] = [
-        "id": .id, "style": .style, "href": .href, "xlink:href": .xlinkHref, "viewBox": .viewBox, "preserveAspectRatio": .preserveAspectRatio,
+        "id": .id, "class": .className, "style": .style, "href": .href, "xlink:href": .xlinkHref, "viewBox": .viewBox, "preserveAspectRatio": .preserveAspectRatio,
         "x": .x, "y": .y, "width": .width, "height": .height, "transform": .transform, "transform-origin": .transformOrigin, "transform-box": .transformBox,
         "display": .display, "visibility": .visibility, "overflow": .overflow, "opacity": .opacity, "color": .color, "fill": .fill,
         "fill-opacity": .fillOpacity, "fill-rule": .fillRule, "clip-rule": .clipRule, "clip-path": .clipPath, "clipPathUnits": .clipPathUnits,
@@ -27,8 +27,14 @@ struct SVGAttributes {
     var others: [String: String] = [:]
 
     var count: Int { values.count + others.count }
-    var steps: Int {
-        let bytes = values.reduce(others.reduce(0) { $0 + 1 + $1.key.utf8.count + $1.value.utf8.count }) { $0 + 1 + $1.value.utf8.count }
+    var steps: Int { stepsWithExtra(0) }
+
+    func stepsWithExtra(_ extraBytes: Int) -> Int {
+        var bytes = extraBytes
+        for item in values { bytes += 1 + item.value.utf8.count }
+        if !others.isEmpty {
+            for (k, v) in others { bytes += 1 + k.utf8.count + v.utf8.count }
+        }
         return 1 + (bytes + (self[.style]?.utf8.count ?? 0)) >> 2
     }
 

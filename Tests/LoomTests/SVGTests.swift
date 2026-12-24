@@ -1111,4 +1111,44 @@ final class SVGTests: XCTestCase {
             XCTAssertNil(scanner.numberHere(), text)
         }
     }
+
+    func testKnownPictureDigestAndByteRangePathParity() throws {
+        let svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+          <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#ff3366"/>
+              <stop offset="100%" stop-color="#2288ee" stop-opacity="0.75"/>
+            </linearGradient>
+            <clipPath id="c"><rect x="2" y="2" width="60" height="60" rx="8"/></clipPath>
+          </defs>
+          <g clip-path="url(#c)" transform="translate(1, 2) scale(0.95)">
+            <path d="M8 12 L24 12 H36 V28 C40 30 44 38 36 44 S20 50 16 42 Q12 36 18 30 T14 20 A6 4 15 0 1 22 18 Z" fill="url(#g)" stroke="#112233" stroke-width="1.5" stroke-dasharray="4 2" stroke-linecap="round"/>
+          </g>
+        </svg>
+        """
+        let (compiled, warnings) = try LoomSVG.compile(svg)
+        XCTAssertEqual(warnings, [])
+        XCTAssertEqual(compiled.digest, 0xb63d_4d50_2639_7f09)
+        let encoded = compiled.encoded()
+        XCTAssertEqual(compiled.digest, LoomVector.fnv(encoded[...]))
+        let decoded = try LoomVector.decode(encoded)
+        XCTAssertEqual(decoded.digest, compiled.digest)
+        XCTAssertEqual(decoded.content, compiled.content)
+
+        let pathCases = [
+            "M0 0L10 20H30V40Z",
+            "m1.5-2.25c1 2 3 4 5 6s2-1 4-2q-1.5.5 2 3t1-1a5 3 30 1 0 4 2z",
+            "M.5.25-.5-.75L1e2-2.5e-1Z",
+            "M10 10 C20 20 30 10 40 20 M0 0 h5 v-5 z",
+        ]
+        for pathText in pathCases {
+            let plain = try LoomSVG.compile("<svg viewBox='0 0 64 64'><path d='\(pathText)'/></svg>").vector
+            let entityEscaped = pathText.replacingOccurrences(of: "M", with: "&#77;").replacingOccurrences(of: "m", with: "&#109;")
+            let decodedAttr = try LoomSVG.compile("<svg viewBox='0 0 64 64'><path d='\(entityEscaped)'/></svg>").vector
+            XCTAssertEqual(plain.digest, decodedAttr.digest, pathText)
+            XCTAssertEqual(plain.content, decodedAttr.content, pathText)
+            XCTAssertEqual(plain.digest, LoomVector.fnv(plain.encoded()[...]), pathText)
+        }
+    }
 }

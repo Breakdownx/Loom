@@ -135,7 +135,7 @@ public struct VectorContent: Hashable {
         for f in points where !(f.isFinite && abs(f) < 1e7) { return "bad coordinate" }
         for f in transforms where !(f.isFinite && abs(f) < 1e7) { return "bad transform" }
         for f in dashes where !(f.isFinite && f >= 0 && f < 1e7) { return "bad dash" }
-        for v in verbs where VectorVerb(rawValue: v) == nil { return "bad path verb" }
+        for v in verbs where v > VectorVerb.close.rawValue { return "bad path verb" }
         for g in gradients {
             guard g.coords.count == (g.radial ? 6 : 4), g.coords.allSatisfy({ $0.isFinite && abs($0) < 1e7 }) else { return "bad gradient" }
             guard g.offsets.count == g.colors.count, g.offsets.count >= 2, g.offsets.count <= limits.maxStops else { return "bad gradient stops" }
@@ -173,19 +173,84 @@ public struct VectorContent: Hashable {
             verbBudget -= Int(n.verbCount)
             guard verbBudget >= 0 else { return "too many path references" }
             var need = 0
-            for k in Int(n.verbStart)..<Int(n.verbStart + n.verbCount) {
-                if k == Int(n.verbStart), verbs[k] != VectorVerb.move.rawValue { return "path must start with a move" }
-                need += VectorVerb(rawValue: verbs[k])?.pointCount ?? 0
+            let vStart = Int(n.verbStart)
+            let vEnd = vStart + Int(n.verbCount)
+            for k in vStart..<vEnd {
+                let v = verbs[k]
+                if k == vStart, v != VectorVerb.move.rawValue { return "path must start with a move" }
+                switch v {
+                case 0, 1: need += 1
+                case 2: need += 2
+                case 3: need += 3
+                default: break
+                }
             }
             guard Int(n.pointStart) + need * 2 <= points.count else { return "path past its points" }
-            for p in [n.fill, n.stroke] {
-                if case let .gradient(g) = p, g < 0 || g >= Int32(gradients.count) { return "bad paint reference" }
-            }
+            if case let .gradient(g) = n.fill, g < 0 || g >= Int32(gradients.count) { return "bad paint reference" }
+            if case let .gradient(g) = n.stroke, g < 0 || g >= Int32(gradients.count) { return "bad paint reference" }
             guard n.fillOpacity.isFinite, n.strokeOpacity.isFinite, n.strokeWidth.isFinite, n.strokeWidth >= 0, n.strokeWidth < 1e6, n.miter.isFinite, n.miter >= 1, n.miter < 1e4, n.dashOffset.isFinite, abs(n.dashOffset) < 1e7 else { return "bad stroke" }
             guard n.cap <= 2, n.join <= 2 else { return "bad stroke style" }
             guard n.dashStart >= 0, n.dashCount >= 0, Int(n.dashCount) <= limits.maxDash, Int(n.dashStart) + Int(n.dashCount) <= dashes.count else { return "bad dash range" }
         }
         return nil
+    }
+}
+
+private protocol VectorByteSink {
+    mutating func u8(_ v: UInt8)
+    mutating func uint(_ v: Int)
+    mutating func float(_ f: Float)
+    mutating func u32(_ v: UInt32)
+    mutating func appendBytes(_ list: [UInt8])
+}
+
+extension Writer: VectorByteSink {
+    @inline(__always)
+    mutating func appendBytes(_ list: [UInt8]) {
+        bytes += list
+    }
+}
+
+private struct VectorDigestHasher: VectorByteSink {
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+
+    @inline(__always)
+    mutating func u8(_ v: UInt8) {
+        hash = (hash ^ UInt64(v)) &* 0x0000_0100_0000_01b3
+    }
+
+    @inline(__always)
+    mutating func uint(_ v: Int) {
+        var x = UInt64(max(0, v))
+        while x >= 0x80 {
+            hash = (hash ^ UInt64((x & 0x7f) | 0x80)) &* 0x0000_0100_0000_01b3
+            x >>= 7
+        }
+        hash = (hash ^ x) &* 0x0000_0100_0000_01b3
+    }
+
+    @inline(__always)
+    mutating func float(_ f: Float) {
+        let bits = f.bitPattern
+        hash = (hash ^ UInt64(bits & 0xff)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64((bits >> 8) & 0xff)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64((bits >> 16) & 0xff)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64(bits >> 24)) &* 0x0000_0100_0000_01b3
+    }
+
+    @inline(__always)
+    mutating func u32(_ v: UInt32) {
+        hash = (hash ^ UInt64(v >> 24)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64((v >> 16) & 0xff)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64((v >> 8) & 0xff)) &* 0x0000_0100_0000_01b3
+        hash = (hash ^ UInt64(v & 0xff)) &* 0x0000_0100_0000_01b3
+    }
+
+    @inline(__always)
+    mutating func appendBytes(_ list: [UInt8]) {
+        for b in list {
+            hash = (hash ^ UInt64(b)) &* 0x0000_0100_0000_01b3
+        }
     }
 }
 
@@ -196,9 +261,9 @@ public final class LoomVector: Hashable {
 
     public init(_ content: VectorContent) {
         self.content = content
-        var w = Writer()
-        LoomVector.encode(content, &w)
-        self.digest = LoomVector.fnv(w.bytes[...])
+        var hasher = VectorDigestHasher()
+        LoomVector.encodeContent(content, &hasher)
+        self.digest = hasher.hash
     }
 
     init(_ content: VectorContent, digest: UInt64) {
@@ -236,23 +301,51 @@ public final class LoomVector: Hashable {
     }
 
     static func encode(_ c: VectorContent, _ w: inout Writer) {
+        let estimate = 32 + c.verbs.count + (c.points.count + c.transforms.count + c.dashes.count) * 4 + (c.nodes.count + c.clipNodes.count) * 24
+        if w.bytes.capacity < w.bytes.count + estimate {
+            w.bytes.reserveCapacity(w.bytes.count + estimate)
+        }
+        encodeContent(c, &w)
+    }
+
+    @inline(__always)
+    private static func encodeFloats<S: VectorByteSink>(_ list: [Float], _ w: inout S) {
+        w.uint(list.count)
+        for f in list { w.float(f) }
+    }
+
+    @inline(__always)
+    private static func encodeNodes<S: VectorByteSink>(_ list: [VectorNode], _ w: inout S) {
+        w.uint(list.count)
+        for i in list.indices {
+            encodeNode(list[i], index: i, &w)
+        }
+    }
+
+    @inline(__always)
+    private static func encodeContent<S: VectorByteSink>(_ c: VectorContent, _ w: inout S) {
         w.u8(0)
-        for f in [c.width, c.height] + c.viewBox { w.float(f) }
+        w.float(c.width)
+        w.float(c.height)
+        for f in c.viewBox { w.float(f) }
         w.u8(c.align)
         w.u8(c.slice ? 1 : 0)
         w.uint(c.verbs.count)
-        w.bytes += c.verbs
-        for list in [c.points, c.transforms, c.dashes] {
-            w.uint(list.count)
-            for f in list { w.float(f) }
-        }
+        w.appendBytes(c.verbs)
+        encodeFloats(c.points, &w)
+        encodeFloats(c.transforms, &w)
+        encodeFloats(c.dashes, &w)
         w.uint(c.gradients.count)
         for g in c.gradients {
             w.u8((g.radial ? 1 : 0) | (g.userSpace ? 2 : 0) | (g.spread << 2))
             w.uint(Int(g.transform) + 1)
             for f in g.coords { w.float(f) }
+            let stopCount = min(g.offsets.count, g.colors.count)
             w.uint(g.offsets.count)
-            for (o, col) in zip(g.offsets, g.colors) { w.float(o); w.u32(col) }
+            for i in 0..<stopCount {
+                w.float(g.offsets[i])
+                w.u32(g.colors[i])
+            }
         }
         w.uint(c.clips.count)
         for k in c.clips {
@@ -261,13 +354,12 @@ public final class LoomVector: Hashable {
             w.uint(Int(k.start))
             w.uint(Int(k.end))
         }
-        for list in [c.clipNodes, c.nodes] {
-            w.uint(list.count)
-            for (i, n) in list.enumerated() { encode(n, index: i, &w) }
-        }
+        encodeNodes(c.clipNodes, &w)
+        encodeNodes(c.nodes, &w)
     }
 
-    static func encode(_ n: VectorNode, index: Int, _ w: inout Writer) {
+    @inline(__always)
+    private static func encodeNode<S: VectorByteSink>(_ n: VectorNode, index: Int, _ w: inout S) {
         w.u8((n.group ? 1 : 0) | (n.evenOdd ? 2 : 0))
         w.uint(Int(n.transform) + 1)
         w.float(n.opacity)
@@ -279,9 +371,9 @@ public final class LoomVector: Hashable {
         w.uint(Int(n.verbStart))
         w.uint(Int(n.verbCount))
         w.uint(Int(n.pointStart))
-        encode(n.fill, &w)
+        encodePaint(n.fill, &w)
         w.float(n.fillOpacity)
-        encode(n.stroke, &w)
+        encodePaint(n.stroke, &w)
         guard !n.stroke.isNone else { return }
         w.float(n.strokeOpacity)
         w.float(n.strokeWidth)
@@ -292,7 +384,8 @@ public final class LoomVector: Hashable {
         w.float(n.dashOffset)
     }
 
-    static func encode(_ p: VectorPaint, _ w: inout Writer) {
+    @inline(__always)
+    private static func encodePaint<S: VectorByteSink>(_ p: VectorPaint, _ w: inout S) {
         switch p {
         case .none: w.u8(0)
         case let .color(c): w.u8(1); w.u32(c)
