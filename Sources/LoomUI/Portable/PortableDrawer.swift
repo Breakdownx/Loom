@@ -1,6 +1,7 @@
 #if LOOM_PORTABLE
 import Foundation
 import LoomCore
+import LoomCoreAnimation
 import LoomNavigation
 
 extension LoomDrawerCurvePlan {
@@ -15,32 +16,33 @@ extension LoomDrawerCurvePlan {
     }
 }
 
-public extension LoomDrawerMotion {
-    func move(_ host: LoomHost, to frame: CGRect) {
-        host.hostView?.place(in: frame, .named("easeOut", duration))
+extension LoomHost {
+    func moveDrawer(to frame: CGRect, duration: TimeInterval, timing: LoomStageTiming) {
+        hostView?.place(in: frame, duration > 0 ? LoomAnimationTiming(kind: timing.kind, duration: duration, delay: 0) : nil)
     }
 }
 
-extension LoomDrawer {
-    static func passPose(of previous: LoomView, to next: LoomView) {
-        if let transform = previous.layer?.affineTransform { next.layer?.setAffineTransform(transform) }
+enum LoomDrawerSurface {
+    static func animate(animated: Bool, completion: (() -> Void)?, _ body: ((() -> Void)?) -> Void) {
+        body(animated ? completion : nil)
+        if !animated { completion?() }
+    }
+}
+
+extension SimpleLayer {
+    func copyDrawerPose(to next: SimpleLayer?) { next?.setAffineTransform(affineTransform) }
+    var shownDrawerSlide: CGFloat? { placedTransform.tx }
+    var shownDrawerScrim: CGFloat? { shownBackground?.alpha }
+
+    func animateDrawerSlide(from: CGFloat, to: CGFloat, curve: LoomCurve?, key: String, completion: (() -> Void)?) {
+        setAffineTransform(LoomTransform(translationX: to, y: 0))
+        if let curve { apply(curve, keyPath: "transform.translation.x", from: from, to: to, key: key) { _ in completion?() } }
     }
 
-    func play(_ transition: LoomDrawerTransition, completion: (() -> Void)?) {
-        guard let panel = content.layer, let scrim = view.layer else { return }
-        let curves = motion.plan.curves(entering: transition.entering)
-        func dim(_ alpha: CGFloat) -> LoomColor { .loomSRGB(red: 0, green: 0, blue: 0, alpha: alpha) }
-        let shift = transition.entering ? transition.slide.start : panel.placedTransform.tx
-        let shade = transition.entering ? dim(transition.scrim.start) : scrim.shownBackground ?? dim(transition.scrim.start)
-        panel.setAffineTransform(LoomTransform(translationX: transition.slide.target, y: 0))
-        scrim.backgroundColor = dim(transition.scrim.target)
-        guard transition.duration > 0 else {
-            completion?()
-            return
-        }
-        func timed(_ curve: LoomDrawerCurvePlan) -> LoomCurve { .timed(curve.timing, duration: transition.duration, delay: 0) }
-        scrim.apply(timed(curves.scrim), keyPath: "backgroundColor", from: shade, to: dim(transition.scrim.target), key: LoomDrawer.scrimKey)
-        panel.apply(timed(curves.slide), keyPath: "transform.translation.x", from: shift, to: transition.slide.target, key: LoomDrawer.slideKey) { _ in completion?() }
+    func animateDrawerScrim(from: CGFloat, to: CGFloat, curve: LoomCurve?, key: String) {
+        let end = LoomColor.loomSRGB(red: 0, green: 0, blue: 0, alpha: to)
+        backgroundColor = end
+        if let curve { apply(curve, keyPath: "backgroundColor", from: LoomColor.loomSRGB(red: 0, green: 0, blue: 0, alpha: from), to: end, key: key) }
     }
 }
 #endif

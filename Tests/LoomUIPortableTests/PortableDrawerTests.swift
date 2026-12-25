@@ -15,7 +15,7 @@ final class PortableDrawerTests: XCTestCase {
     override func setUp() {
         savedReduce = LoomDrawer.reducesMotion
         LoomDrawer.reducesMotion = { false }
-        time = LoomHostClock.now
+        time = max(LoomHostClock.now, LoomHostMotion.latest)
         LoomHostMotion.now = { [unowned self] in time }
     }
 
@@ -224,6 +224,31 @@ final class PortableDrawerTests: XCTestCase {
         XCTAssertTrue(key(0))
         drawer.view.removeFromSuperview()
         XCTAssertFalse(key(0))
+    }
+
+    func testDrawerMotionMoveUsesTheEnterCurveInsteadOfEaseOut() {
+        let desktop = LoomHostView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        let easeOut = LoomHostView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        root.addSubview(desktop)
+        root.addSubview(easeOut)
+        let target = CGRect(x: 200, y: 0, width: 100, height: 100)
+        LoomDrawerMotion.named("desktop", milliseconds: 200).move(desktop, to: target)
+        LoomDrawerMotion.named("easeOut", milliseconds: 200).move(easeOut, to: target)
+        pass(0.04)
+        XCTAssertGreaterThan(desktop.shownFrame.minX, easeOut.shownFrame.minX + 20)
+        pass(0.17)
+        XCTAssertEqual(desktop.shownFrame, target)
+        XCTAssertEqual(easeOut.shownFrame, target)
+    }
+
+    func testDrawerMotionMoveWithZeroDurationPlacesImmediately() {
+        let host = LoomHostView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        root.addSubview(host)
+        let target = CGRect(x: 180, y: 20, width: 100, height: 100)
+        LoomDrawerMotion.named("desktop", milliseconds: 0).move(host, to: target)
+        XCTAssertEqual(host.frame, target)
+        XCTAssertEqual(host.shownFrame, target)
+        XCTAssertNil(host.layer?.animationKeys())
     }
 }
 #endif

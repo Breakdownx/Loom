@@ -32,10 +32,6 @@ extension Renderer {
     var mediaOwnerView: LoomHost? { mediaVisibilityView ?? hostView }
 }
 
-public extension LoomDrawerMotion {
-    func move(_ host: LoomHost, to frame: CGRect) { host.move(to: frame, duration: duration, timing: enter) }
-}
-
 public extension LoomView {
     @_spi(LoomTools) static var input: LoomInputHost = LoomAppKitInput()
 

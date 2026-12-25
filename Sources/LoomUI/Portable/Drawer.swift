@@ -18,6 +18,10 @@ public struct LoomDrawerMotion: Equatable {
     public static func named(_ curve: String?, milliseconds: Double? = nil) -> LoomDrawerMotion {
         LoomDrawerMotion(plan: .named(curve, milliseconds: milliseconds))
     }
+
+    public func move(_ host: LoomHost, to frame: CGRect) {
+        host.moveDrawer(to: frame, duration: duration, timing: enter)
+    }
 }
 
 extension LoomView {
@@ -159,6 +163,27 @@ public final class LoomDrawer: LoomDrawerHost {
     }
 
     var motionDuration: Double { LoomDrawer.reducesMotion() ? 0 : motion.duration }
+
+    static func passPose(of previous: LoomView, to next: LoomView) {
+        previous.layer?.copyDrawerPose(to: next.layer)
+    }
+
+    func play(_ transition: LoomDrawerTransition, completion: (() -> Void)?) {
+        content.wantsLayer = true
+        guard let panel = content.layer, let scrim = view.layer else {
+            completion?()
+            return
+        }
+        let curves = motion.plan.curves(entering: transition.entering)
+        let slideFrom = transition.entering ? transition.slide.start : panel.shownDrawerSlide ?? transition.slide.start
+        let scrimFrom = transition.entering ? transition.scrim.start : scrim.shownDrawerScrim ?? transition.scrim.start
+        let slideCurve = transition.duration > 0 ? LoomCurve.timed(curves.slide.timing, duration: transition.duration, delay: 0) : nil
+        let scrimCurve = transition.duration > 0 ? LoomCurve.timed(curves.scrim.timing, duration: transition.duration, delay: 0) : nil
+        LoomDrawerSurface.animate(animated: transition.duration > 0, completion: completion) { done in
+            scrim.animateDrawerScrim(from: scrimFrom, to: transition.scrim.target, curve: scrimCurve, key: LoomDrawer.scrimKey)
+            panel.animateDrawerSlide(from: slideFrom, to: transition.slide.target, curve: slideCurve, key: LoomDrawer.slideKey, completion: done)
+        }
+    }
 
     static let slideKey = "loom.drawer.slide"
     static let scrimKey = "loom.drawer.scrim"

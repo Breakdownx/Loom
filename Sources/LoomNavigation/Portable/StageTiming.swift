@@ -25,7 +25,7 @@ public struct LoomStageCurve: RawRepresentable, Hashable, LoomTransitionCurve {
 }
 
 public struct LoomStageTiming: Hashable {
-    let kind: LoomAnimationTiming.Kind
+    package let kind: LoomAnimationTiming.Kind
 
     public init(name: LoomStageCurve) {
         kind = name.kind
