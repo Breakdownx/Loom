@@ -956,5 +956,26 @@ final class PortableHostedLayerTests: XCTestCase {
         XCTAssertEqual(shown, [4, 5])
         XCTAssertEqual(load.layer.animationKeys(), ["contents"])
     }
+
+    func testReentrantImageLoadCancelsObsoleteRequestAndPreventsCaptureClears() throws {
+        let load = LoomImageLoad(), picture = try solid([255, 0, 0, 255], side: 3)
+        var cancellations = 0
+        load.load { old in
+            load.load { current in
+                current(picture, false)
+                return LoomImageRequest { cancellations += 1 }
+            }
+            old(nil, false)
+            return LoomImageRequest { cancellations += 1 }
+        }
+        XCTAssertTrue(load.image === picture)
+        XCTAssertEqual(cancellations, 1)
+        load.preventsCapture = true
+        XCTAssertTrue(load.layer.isHeldFromCapture)
+        XCTAssertNil(load.image)
+        XCTAssertEqual(cancellations, 2)
+        load.preventsCapture = false
+        XCTAssertFalse(load.layer.isHeldFromCapture)
+    }
 }
 #endif

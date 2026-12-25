@@ -2807,7 +2807,7 @@ final class ImageLayer: LoomLayer {
             let loading = LoomImageLoad.loading === self
             if loading {
                 self.deliveredNow = true
-                if let image, image === LoomImageLoad.offered { return }
+                if LoomImageLoad.isOffered(image, by: self) { return }
             }
             let shade = k.gray && tint == nil ? image.map(LoomLinearGray.image) : image
             let drawn = space.flatMap { space in shade.map { LoomRasterSpace.drawn($0, space: space) } } ?? shade
@@ -2821,11 +2821,9 @@ final class ImageLayer: LoomLayer {
                 self.applyLoaded(image, animated: animated)
             }
         }
-        let outer = (LoomImageLoad.loading, LoomImageLoad.offered)
-        LoomImageLoad.loading = self
-        LoomImageLoad.offered = nil
-        request = transforms ? source.loadImage(name, size: size, scale: scale, options: options, update: deliver) : source.loadImage(name, size: size, scale: scale, update: deliver)
-        (LoomImageLoad.loading, LoomImageLoad.offered) = outer
+        request = LoomImageLoad.withLoading(self) {
+            transforms ? source.loadImage(name, size: size, scale: scale, options: options, update: deliver) : source.loadImage(name, size: size, scale: scale, update: deliver)
+        }
         if request?.tracksViewportPriority == true { imageRenderer?.trackImagePriority(self) }
         if !deliveredNow, handedOff == nil, change.clearsWhilePending, generation == g, contents != nil { contents = nil }
     }

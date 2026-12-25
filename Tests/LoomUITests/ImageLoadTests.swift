@@ -30,4 +30,37 @@ final class ImageLoadTests: XCTestCase {
         LoomCaptureMask.drainForTesting()
         XCTAssertNil(load.layer.mask)
     }
+
+    @MainActor func testShownImageAndRasterSpaceAreExposedOnlyDuringLoadAndDirectSetEndsFade() throws {
+        let load = LoomImageLoad()
+        let first = try XCTUnwrap(CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)?.makeImage())
+        let second = try XCTUnwrap(CGContext(data: nil, width: 3, height: 3, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)?.makeImage())
+        let third = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)?.makeImage())
+        XCTAssertNil(LoomImageLoad.shownImage)
+        XCTAssertNil(LoomImageLoad.rasterSpace)
+        load.image = first
+        var widths: [Int] = []
+        load.didDisplay = { widths.append($0.width) }
+        var deliver: ((CGImage?, Bool) -> Void)?
+        var offered: CGImage?, space: CGColorSpace?
+        load.load { update in
+            deliver = update
+            space = LoomImageLoad.rasterSpace
+            offered = LoomImageLoad.shownImage
+            update(first, false)
+            return LoomImageRequest {}
+        }
+        XCTAssertTrue(offered === first)
+        XCTAssertNotNil(space)
+        XCTAssertNil(LoomImageLoad.shownImage)
+        XCTAssertNil(LoomImageLoad.rasterSpace)
+        XCTAssertEqual(widths, [2])
+        deliver?(second, true)
+        XCTAssertTrue(load.image === second)
+        XCTAssertEqual(widths, [2, 3])
+        XCTAssertNotNil(load.layer.animation(forKey: "contents"))
+        load.image = third
+        XCTAssertNil(load.layer.animation(forKey: "contents"))
+        XCTAssertEqual(widths, [2, 3, 4])
+    }
 }

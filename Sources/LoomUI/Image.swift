@@ -20,70 +20,43 @@ extension LoomCaptureMask {
     }
 }
 
-public final class LoomImageLoad {
-    private let display = ImageLayer()
-    private let request = LoomImageRequestSlot<CGImage?>()
-    public var layer: CALayer { display }
-    public var didDisplay: ((CGImage) -> Void)? { didSet { noteDisplay() } }
-    public var image: CGImage? {
-        get { display.contents as! CGImage? }
-        set { display.applyLoaded(newValue, animated: false); noteDisplay() }
+extension ImageLayer: LoomImageLoadDisplay {
+    var displayLayer: CALayer { self }
+    var displayedImage: CGImage? {
+        get { contents as! CGImage? }
+        set { removeAnimation(forKey: "contents"); applyLoaded(newValue, animated: false) }
     }
-
-    public init() {
-        display.anchorPoint = .zero
-    }
-
-    public var preventsCapture = false {
-        didSet {
-            guard oldValue != preventsCapture else { return }
-            clear()
-            guard preventsCapture, #available(macOS 10.15, *) else { display.mask = nil; return }
-            let placeholder = LoomCaptureMask.Placeholder()
-            display.mask = placeholder
-            LoomCaptureMask.make { [weak display, weak placeholder] mask in
-                guard let display, let placeholder, display.mask === placeholder else { return }
-                mask.frame = display.bounds
-                display.mask = mask
-            }
-        }
-    }
-
-    public func noteDisplay() {
-        if let image { didDisplay?(image) }
-    }
-
-    public func clear() {
-        cancel()
-        image = nil
-    }
-
-    public func cancel() {
-        request.cancel()
-    }
-
-    public func load(_ start: (@escaping (CGImage?, Bool) -> Void) -> LoomImageRequest?) {
-        request.load(start) { [weak self] image, animated in
-            guard let self else { return }
-            display.applyLoaded(image, animated: animated && display.contents != nil)
-            noteDisplay()
-        }
-    }
-
-    static weak var loading: ImageLayer?
-    static var offered: CGImage?
-
-    public static var rasterSpace: CGColorSpace? {
-        loading?.rasterSpace
-    }
-
-    public static var shownImage: CGImage? {
-        guard let layer = loading, layer.offersShown, let contents = layer.contents else { return nil }
+    var offeredImage: CGImage? {
+        guard offersShown, let contents else { return nil }
         let object = contents as AnyObject
         guard CFGetTypeID(object) == CGImage.typeID else { return nil }
-        let image = object as! CGImage
-        offered = image
-        return image
+        return (object as! CGImage)
+    }
+    var loadRasterSpace: CGColorSpace? { rasterSpace }
+
+    func setPreventsCapture(_ preventsCapture: Bool) {
+        guard preventsCapture, #available(macOS 10.15, *) else { mask = nil; return }
+        let placeholder = LoomCaptureMask.Placeholder()
+        mask = placeholder
+        LoomCaptureMask.make { [weak self, weak placeholder] mask in
+            guard let self, let placeholder, self.mask === placeholder else { return }
+            mask.frame = self.bounds
+            self.mask = mask
+        }
+    }
+
+    func applyLoadedImage(_ image: CGImage?, animated: Bool) {
+        let fades = image != nil && animated && contents != nil
+        if !fades { removeAnimation(forKey: "contents") }
+        applyLoaded(image, animated: fades)
+    }
+}
+
+extension LoomImageLoad {
+    static func makeDisplay() -> any LoomImageLoadDisplay {
+        let layer = ImageLayer()
+        layer.anchorPoint = .zero
+        return layer
     }
 }
 
