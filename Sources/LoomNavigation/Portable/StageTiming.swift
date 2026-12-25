@@ -47,4 +47,11 @@ public extension ContainedViewLayoutTransition {
 }
 
 typealias LoomStageTransaction = LoomLayerTransactions<LoomImmediateTransaction>
+#else
+import LoomCoreAnimation
+import LoomCoreAnimationCA
+
+public typealias LoomStageCurve = CAMediaTimingFunctionName
+public typealias LoomStageTiming = CAMediaTimingFunction
+typealias LoomStageTransaction = LoomLayerTransactions<CATransaction>
 #endif

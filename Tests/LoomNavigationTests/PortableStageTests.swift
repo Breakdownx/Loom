@@ -164,6 +164,31 @@ final class PortableStageTests: XCTestCase {
         XCTAssertNil(header.superview)
     }
 
+    func testAnImmediateHeaderDismissalCancelsAnInFlightDeparture() {
+        let header = LoomHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 40))
+        let place: (LoomHostView, CGRect) -> Void = { $0.frame = $1 }
+        navigation.stage.layoutHeaders([.init(view: header, height: 40, realHeight: 40)], x: 0, width: 800, place: place)
+        LoomNavigationStage.dismissHeader(header, height: 40, animated: true)
+        wait(0.05)
+        XCTAssertTrue(header.isSliding)
+        LoomNavigationStage.dismissHeader(header, height: 40, animated: false)
+        XCTAssertNil(header.superview)
+        XCTAssertFalse(header.isSliding)
+        header.frame = CGRect(x: 0, y: 0, width: 800, height: 40)
+        navigation.stage.attach(header)
+        wait(1)
+        XCTAssertTrue(header.superview === navigation.stage)
+    }
+
+    func testMoveWithNonFiniteTargetCallsCompletionWithFalse() {
+        let page = LoomHostView(frame: CGRect(x: 24, y: 12, width: 800, height: 600))
+        navigation.stage.attach(page)
+        var results: [Bool] = []
+        LoomNavigationStage.move(page, to: .nan, duration: 0.5) { results.append($0) }
+        XCTAssertEqual(results, [false])
+        XCTAssertEqual(page.frame.origin, CGPoint(x: 24, y: 12))
+    }
+
     func testAnAnimatedPageHeightChangeStartsAtShownHeightAndEases() {
         let previous = LoomNavigationStage.headerMotion
         defer { LoomNavigationStage.headerMotion = previous }
