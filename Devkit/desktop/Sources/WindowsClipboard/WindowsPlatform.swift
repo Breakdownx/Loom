@@ -31,6 +31,7 @@ public final class WindowsPlatform: PlatformServicing {
     public let application: PlatformApplication
     public let sounds: PlatformSounds
     public let speech: PlatformSpeech
+    public let callSound: PlatformCallSound
     public let processUsage: PlatformProcessUsage
     public let accessibility: PlatformAccessibility
     public let secrets: PlatformSecrets
@@ -88,7 +89,7 @@ public final class WindowsPlatform: PlatformServicing {
 
     init(_ owner: ClipboardOwner, notifications: PlatformNotifications? = nil, idle: (() -> TimeInterval)? = nil, tray: TrayOwner? = nil, appearance: WindowsAppearanceCenter? = nil, taskbar: Taskbar? = nil,
          secrets: PlatformSecrets? = nil, webViews: PlatformWebViews? = nil, keyboard: WindowsKeyboardLanguages? = nil, shortcuts: DesktopShortcutMonitor? = nil, assistive: WindowsAssistiveSource? = nil,
-         filePreviews: WindowsFilePreviewBus? = nil, links: WindowsLinkHandler? = nil, microphone: WindowsMicrophoneHost? = nil, address: @escaping () -> Data? = { nil }) {
+         filePreviews: WindowsFilePreviewBus? = nil, links: WindowsLinkHandler? = nil, microphone: WindowsMicrophoneHost? = nil, callSound: WindowsCallSoundHost? = nil, address: @escaping () -> Data? = { nil }) {
         base = Platform.current
         self.secrets = secrets ?? base.secrets
         self.webViews = webViews ?? base.webViews
@@ -112,7 +113,8 @@ public final class WindowsPlatform: PlatformServicing {
         } ?? base.accessibility
         pasteboard = WindowsPasteboard(Clipboard(owner))
         #if os(Windows)
-        devices = WindowsCaptureDevices(microphone: microphone ?? HostMicrophone())
+        let microphoneHost = microphone ?? HostMicrophone()
+        devices = WindowsCaptureDevices(microphone: microphoneHost)
         let shell = WindowsWorkspace(shell: HostShell(), events: WindowsSessionEvents(bus: HostSessionEvents(), deliver: Self.onMain),
                                      base: base.workspace, fileIcons: HostFileIcons(), processShell: HostProcessShell(),
                                      thumbnails: WindowsFileThumbnails(shell: HostFileThumbnails()), deliver: Self.onMain)
@@ -134,6 +136,7 @@ public final class WindowsPlatform: PlatformServicing {
         let feedback = WindowsFeedback(cursorHost: HostSounds(), soundHost: HostSounds())
         sounds = feedback
         speech = WindowsSpeech(host: HostSpeech(), onMain: Self.onMain)
+        self.callSound = callSound.map { WindowsCallSound(host: $0, microphone: microphoneHost) } ?? WindowsCallSound(microphone: microphoneHost)
         userVerification = WindowsUserVerification(host: HostHello(window: { [weak appHost] in appHost?.activeWindowHandle ?? 0 }), onMain: Self.onMain)
         passkeys = WindowsPasskeys(host: HostPasskeys(window: { [weak appHost] in appHost?.activeWindowHandle ?? 0 }), onMain: Self.onMain)
         cursor = HostCursor(over: feedback)
@@ -152,6 +155,7 @@ public final class WindowsPlatform: PlatformServicing {
         location = base.location
         sounds = base.sounds
         speech = base.speech
+        self.callSound = callSound.map { WindowsCallSound(host: $0, microphone: microphone) } ?? base.callSound
         userVerification = base.userVerification
         processUsage = base.processUsage
         passkeys = base.passkeys
