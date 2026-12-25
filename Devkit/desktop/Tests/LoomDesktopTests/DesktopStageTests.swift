@@ -5471,6 +5471,63 @@ final class DesktopStageTests: XCTestCase {
         XCTAssertEqual((root.document.surface as? Screen)?.viewport.width, 700)
     }
 
+    func testAttributedTextHitsOnlyOverLinksAndPassesPlainClicksThrough() throws {
+        typealias Label = LoomCoreTextBackend.Label
+        prepareDesktopText()
+        size = CGSize(width: 300, height: 80)
+
+        let host = LoomHostView(frame: CGRect(origin: .zero, size: size))
+        var underClicks = 0
+        let below = LoomView(document: try LoomCompiler.compile("Rect().onTap { emit(\"below\") }.fillWidth().fillHeight()"), context: LoomUIContext(theme: .light, localize: { $0 }), frame: host.bounds, trust: .app)
+        below.onEmit = { _, _ in underClicks += 1 }
+        host.addSubview(below)
+
+        let font = LoomFont.systemFont(ofSize: 13), black = LoomColor(red: 0, green: 0, blue: 0, alpha: 1)
+        let text = LoomAttributedText(frame: .zero, alignment: .natural, usesNativeFontSmoothing: true)
+        host.addSubview(text)
+        let label = Label.markdown("Plain words then [a link](payload)", font: font, boldFont: font, color: black, linkColor: black)
+        text.update(label, width: 280, lineLimit: 1)
+        text.setFrameOrigin(CGPoint(x: 10, y: 20))
+        try show(host)
+        settle()
+
+        let loom = try XCTUnwrap(text.subviews.first as? LoomView)
+        let plainWidth = try XCTUnwrap(Label.markdown("Plain words then ", font: font, boldFont: font, color: black, linkColor: black).layout(width: 280, lineLimit: 1, alignment: .natural)).size.width
+        let linkPoint = CGPoint(x: text.frame.minX + plainWidth + 10, y: text.frame.midY)
+        let plainPoint = CGPoint(x: text.frame.minX + 8, y: text.frame.midY)
+        func press(_ point: CGPoint) {
+            for kind: UInt32 in 0 ... 2 { mouse(kind, Float(point.x), Float(point.y), 0, 1, 0) }
+            draw()
+        }
+
+        XCTAssertTrue(host.hitTest(linkPoint) === below)
+        XCTAssertNil(text.hitTest(linkPoint))
+        press(linkPoint)
+        XCTAssertEqual(underClicks, 1)
+
+        var opened: [String] = []
+        text.onLink = { opened.append("\($0)") }
+        XCTAssertTrue(host.hitTest(linkPoint) === loom)
+        XCTAssertTrue(host.hitTest(plainPoint) === below)
+
+        press(linkPoint)
+        XCTAssertEqual(opened, ["payload"])
+        XCTAssertEqual(underClicks, 1)
+
+        press(plainPoint)
+        XCTAssertEqual(opened, ["payload"])
+        XCTAssertEqual(underClicks, 2)
+
+        text.isHidden = true
+        XCTAssertNil(text.hitTest(linkPoint))
+        text.isHidden = false
+
+        text.update(Label.markdown("No links", font: font, boldFont: font, color: black, linkColor: black), width: 280, lineLimit: 1)
+        settle()
+        XCTAssertNil(text.hitTest(linkPoint))
+        XCTAssertTrue(host.hitTest(linkPoint) === below)
+    }
+
     func testTheSettingsScreenOfTelegramOpensThePeerPage() throws {
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../..").standardizedFileURL
         let prelude = folder.appendingPathComponent("assets/prelude/prelude.loom")
