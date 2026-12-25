@@ -6,8 +6,12 @@ import LoomUI
 import XCTest
 
 final class PortableAgentToolsTests: XCTestCase {
-    private let toolNames = ["loom_docs", "loom_strings", "loom_list_screens", "loom_read_screen", "loom_check", "loom_graph"]
-    private let home = "import shop\nstate count = 1\nVStack {\n    PriceTag(label: \"Tea\")\n    Text(l10n(\"Cart.Title\"))\n    Button(\"Buy\") { shop.buy(\"tea\") }\n}\n"
+    private let toolNames = [
+        "loom_docs", "loom_strings", "loom_list_screens", "loom_read_screen", "loom_check", "loom_graph",
+        "loom_write_screen", "loom_edit_screen", "loom_revert_screen", "loom_history", "loom_undo", "loom_redo", "loom_goto",
+        "loom_read_components", "loom_write_components", "loom_revert_components",
+    ]
+    private let home = "import shop\nstate count = 1\nVStack {\n    PriceTag(label: \"Tea\")\n    Text(l10n(\"Cart.Title\")).id(\"title\").padding(8)\n    Button(\"Buy\") { shop.buy(\"tea\") }\n}\n"
 
     private func makeDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("loomc-tool-\(UUID().uuidString)", isDirectory: true)
@@ -40,7 +44,7 @@ final class PortableAgentToolsTests: XCTestCase {
             LoomFunction("buy", ["id"], kind: .action, access: .user, summary: "Buys an item."),
             LoomFunction("refund", ["id"], kind: .action, access: .app, summary: "Returns an item."),
         ])
-        return LoomHostProfile(name: "Shop", prelude: { "component PriceTag(label) { Text(label) }\n" }, preludeDocs: { "# Shop prelude\n" },
+        return LoomHostProfile(name: "Shop", prelude: { "let pageInset = 16\ncomponent PriceTag(label) { Text(label) }\n" }, preludeDocs: { "# Shop prelude\n" },
                                docs: ["checkout": { "# Checkout guide\n\nShow the currency.\n" }],
                                libraries: { LoomLibraries.standard.merged(with: LoomLibraries([shop])) },
                                tooling: LoomHostTooling(stringsPath: "en.strings"))
@@ -67,7 +71,7 @@ final class PortableAgentToolsTests: XCTestCase {
         String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }
 
-    func testToolsPrintsTheSchemasOfTheReadingTools() throws {
+    func testToolsPrintsTheSchemasOfThePortableTools() throws {
         let result = LoomPortableCommandLine.run(["loomc", "tools"], host: profile, currentDirectory: try makeDirectory())
         XCTAssertEqual(result.exitCode, 0, result.stderr)
         let schemas = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [[String: Any]])
@@ -76,6 +80,10 @@ final class PortableAgentToolsTests: XCTestCase {
         let input = try XCTUnwrap(schemas[3]["input_schema"] as? [String: Any])
         XCTAssertEqual(input["required"] as? [String], ["id"])
         XCTAssertEqual((input["properties"] as? [String: [String: String]])?["id"]?["type"], "string")
+        let writeInput = try XCTUnwrap(schemas[6]["input_schema"] as? [String: Any])
+        XCTAssertEqual(writeInput["required"] as? [String], ["id", "source"])
+        let componentsInput = try XCTUnwrap(schemas[14]["input_schema"] as? [String: Any])
+        XCTAssertEqual(componentsInput["required"] as? [String], ["source"])
     }
 
     func testHelpAndUsageErrors() throws {
@@ -335,5 +343,207 @@ final class PortableAgentToolsTests: XCTestCase {
         XCTAssertNotNil(try tool("loom_check", "{\"source\": \"Text(\\\"a\\\")\"}", in: makeRepository())["nodes"])
         XCTAssertNil(LoomCompilation.compileWithModules)
         XCTAssertThrowsError(try LoomCompilation.compile("", nil, nil, .app)) { XCTAssertEqual("\($0)", "previous compiler") }
+    }
+
+    func testWriteEditAndRevertScreen() throws {
+        let repo = try makeRepository()
+        let coffee = home.replacingOccurrences(of: "\"Tea\"", with: "\"Coffee\"")
+        let written = try tool("loom_write_screen", try json(["id": "shop.home", "source": coffee, "request": "switch to coffee"]), in: repo)
+        XCTAssertEqual(written["version"] as? Int, 1)
+        XCTAssertEqual(written["versions"] as? Int, 2)
+        XCTAssertEqual(written["canUndo"] as? Bool, true)
+        XCTAssertEqual(written["canRedo"] as? Bool, false)
+        XCTAssertEqual(written["renderCheck"] as? String, "skipped")
+        XCTAssertEqual(written["note"] as? String, "Render check did not run on this platform.")
+        XCTAssertTrue(try XCTUnwrap(written["diff"] as? String).contains("\"Coffee\""))
+        XCTAssertEqual(try String(contentsOf: repo.appendingPathComponent("overrides/shop.home.loom"), encoding: .utf8), coffee)
+        XCTAssertEqual(try tool("loom_read_screen", "{\"id\": \"shop.home\"}", in: repo)["source"] as? String, coffee)
+
+        let broken = try tool("loom_write_screen", try json(["id": "shop.home", "source": "state count = 1\nText(missing)\n"]), in: repo)
+        XCTAssertEqual(broken["installed"] as? Bool, false)
+        XCTAssertNotNil(broken["errors"])
+        XCTAssertEqual(try String(contentsOf: repo.appendingPathComponent("overrides/shop.home.loom"), encoding: .utf8), coffee)
+
+        let badContract = try tool("loom_write_screen", try json(["id": "shop.home", "source": "Text(\"No state\")\n"]), in: repo)
+        XCTAssertEqual(badContract["installed"] as? Bool, false)
+        XCTAssertEqual(badContract["contract"] as? String, "missing state: count")
+        XCTAssertEqual(try String(contentsOf: repo.appendingPathComponent("overrides/shop.home.loom"), encoding: .utf8), coffee)
+
+        let refused = try tool("loom_write_screen", try json(["id": "shop.home", "source": "import shop\nstate count = 1\nButton(\"No\") { shop.refund(\"tea\") }\n"]), in: repo)
+        XCTAssertEqual(refused["installed"] as? Bool, false)
+        XCTAssertNotNil(refused["errors"])
+
+        let dryRun = try tool("loom_edit_screen", try json(["id": "shop.home", "edits": [["old": "\"Coffee\"", "new": "\"Matcha\""]], "dry_run": true]), in: repo)
+        XCTAssertEqual(dryRun["installed"] as? Bool, false)
+        XCTAssertEqual(dryRun["renderCheck"] as? String, "skipped")
+        XCTAssertTrue(try XCTUnwrap(dryRun["diff"] as? String).contains("\"Matcha\""))
+        XCTAssertEqual(try String(contentsOf: repo.appendingPathComponent("overrides/shop.home.loom"), encoding: .utf8), coffee)
+
+        let edited = try tool("loom_edit_screen", try json(["id": "shop.home", "edits": [["old": "\"Coffee\"", "new": "\"Matcha\""]], "request": "try matcha"]), in: repo)
+        XCTAssertEqual(edited["version"] as? Int, 2)
+        XCTAssertEqual(edited["versions"] as? Int, 3)
+        XCTAssertEqual(edited["renderCheck"] as? String, "skipped")
+        XCTAssertTrue(try String(contentsOf: repo.appendingPathComponent("overrides/shop.home.loom"), encoding: .utf8).contains("\"Matcha\""))
+
+        let reverted = try tool("loom_revert_screen", "{\"id\": \"shop.home\"}", in: repo)
+        XCTAssertEqual(reverted["version"] as? Int, 0)
+        XCTAssertEqual(reverted["canUndo"] as? Bool, false)
+        XCTAssertEqual(reverted["canRedo"] as? Bool, true)
+        XCTAssertTrue(try XCTUnwrap(reverted["diff"] as? String).contains("\"Tea\""))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("overrides/shop.home.loom").path))
+        XCTAssertEqual(try tool("loom_read_screen", "{\"id\": \"shop.home\"}", in: repo)["source"] as? String, home)
+
+        let restored = try tool("loom_redo", "{\"id\": \"shop.home\", \"steps\": 2}", in: repo)
+        XCTAssertEqual(restored["version"] as? Int, 2)
+        XCTAssertTrue(try String(contentsOf: repo.appendingPathComponent("overrides/shop.home.loom"), encoding: .utf8).contains("\"Matcha\""))
+    }
+
+    func testHistoryUndoRedoGotoAndElementRestore() throws {
+        let repo = try makeRepository()
+        _ = try tool("loom_edit_screen", try json(["id": "shop.home", "edits": [["old": "padding(8)", "new": "padding(16)"]], "request": "more padding"]), in: repo)
+        _ = try tool("loom_edit_screen", try json(["id": "shop.home", "edits": [["old": "\"Tea\"", "new": "\"Cocoa\""]], "request": "rename drink"]), in: repo)
+
+        let history = try tool("loom_history", "{\"id\": \"shop.home\"}", in: repo)
+        XCTAssertEqual(history["current"] as? Int, 2)
+        let versions = try XCTUnwrap(history["versions"] as? [[String: Any]])
+        XCTAssertEqual(versions.map { $0["version"] as? Int }, [0, 1, 2])
+        XCTAssertEqual(versions.map { $0["request"] as? String }, ["", "more padding", "rename drink"])
+
+        let undone = try tool("loom_undo", "{\"id\": \"shop.home\"}", in: repo)
+        XCTAssertEqual(undone["version"] as? Int, 1)
+        XCTAssertEqual(undone["canUndo"] as? Bool, true)
+        XCTAssertEqual(undone["canRedo"] as? Bool, true)
+        XCTAssertTrue(try XCTUnwrap(tool("loom_read_screen", "{\"id\": \"shop.home\"}", in: repo)["source"] as? String).contains("\"Tea\""))
+
+        let redone = try tool("loom_redo", "{\"id\": \"shop.home\"}", in: repo)
+        XCTAssertEqual(redone["version"] as? Int, 2)
+        XCTAssertEqual(redone["canRedo"] as? Bool, false)
+
+        let restoredElement = try tool("loom_goto", try json(["id": "shop.home", "version": 0, "element": "title", "property": "padding"]), in: repo)
+        XCTAssertEqual(restoredElement["version"] as? Int, 3)
+        let afterRestore = try XCTUnwrap(tool("loom_read_screen", "{\"id\": \"shop.home\"}", in: repo)["source"] as? String)
+        XCTAssertTrue(afterRestore.contains("padding(8)"), afterRestore)
+        XCTAssertTrue(afterRestore.contains("\"Cocoa\""), afterRestore)
+
+        let jumped = try tool("loom_goto", "{\"id\": \"shop.home\", \"version\": 1}", in: repo)
+        XCTAssertEqual(jumped["version"] as? Int, 1)
+        let branched = try tool("loom_edit_screen", try json(["id": "shop.home", "edits": [["old": "\"Tea\"", "new": "\"Chai\""]], "request": "chai"]), in: repo)
+        XCTAssertEqual(branched["version"] as? Int, 2)
+        XCTAssertEqual(branched["versions"] as? Int, 3)
+        XCTAssertEqual(branched["canRedo"] as? Bool, false)
+
+        XCTAssertEqual(try failure("loom_goto", "{\"id\": \"shop.home\"}", in: repo), "missing version; see loom_history")
+        XCTAssertEqual(try failure("loom_goto", "{\"id\": \"shop.home\", \"version\": 9}", in: repo), "shop.home has no version 9; versions: 0, 1, 2")
+        XCTAssertEqual(try failure("loom_goto", "{\"id\": \"shop.home\", \"version\": 0, \"property\": \"padding\"}", in: repo), "Specify an element to restore")
+        XCTAssertEqual(try failure("loom_undo", "{\"id\": \"shop.home\", \"steps\": true}", in: repo), "steps must be a whole number")
+        XCTAssertEqual(try failure("loom_redo", "{\"id\": \"shop.home\", \"steps\": -1}", in: repo), "steps must be a whole number")
+    }
+
+    func testComponentsReadWriteRevertAndHistory() throws {
+        let repo = try makeRepository()
+        let initial = try tool("loom_read_components", in: repo)
+        XCTAssertEqual(initial["source"] as? String, "")
+        XCTAssertEqual(initial["constants"] as? [[String: String]], [["name": "pageInset", "value": "16"]])
+
+        let firstSource = "let pageInset = 24\ncomponent Badge(label) { Text(label) }\n"
+        let dryRun = try tool("loom_write_components", try json(["source": firstSource, "dry_run": true]), in: repo)
+        XCTAssertEqual(dryRun["written"] as? Bool, false)
+        XCTAssertEqual(dryRun["components"] as? [String], ["Badge"])
+        XCTAssertEqual(dryRun["constants"] as? [String], ["pageInset"])
+        XCTAssertTrue(try XCTUnwrap(dryRun["diff"] as? String).contains("+let pageInset = 24"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("overrides/components.loom").path))
+
+        let first = try tool("loom_write_components", try json(["source": firstSource, "request": "add badge"]), in: repo)
+        XCTAssertEqual(first["version"] as? Int, 1)
+        XCTAssertEqual(first["versions"] as? Int, 2)
+        XCTAssertEqual(first["canUndo"] as? Bool, true)
+        XCTAssertEqual(first["canRedo"] as? Bool, false)
+        let afterFirst = try tool("loom_read_components", in: repo)
+        XCTAssertEqual(afterFirst["source"] as? String, firstSource)
+        XCTAssertEqual(afterFirst["constants"] as? [[String: String]], [["name": "pageInset", "value": "16", "user": "24"]])
+
+        let withBadge = try tool("loom_edit_screen", try json(["id": "shop.home", "edits": [["old": "PriceTag(label: \"Tea\")", "new": "Badge(label: \"Tea\")"]]]), in: repo)
+        XCTAssertEqual(withBadge["version"] as? Int, 1)
+
+        XCTAssertTrue(try failure("loom_write_components", try json(["source": "component Bad( { Text(\"x\") }"]), in: repo).hasPrefix("components do not compile:"))
+        XCTAssertTrue(try failure("loom_write_components", try json(["source": "import shop\nButton(\"x\") { shop.refund(\"a\") }\n"]), in: repo).hasPrefix("components do not compile:"))
+
+        let secondSource = "let pageInset = 32\ncomponent Badge(label) { Text(label).padding(4) }\n"
+        let second = try tool("loom_write_components", try json(["source": secondSource, "request": "more inset"]), in: repo)
+        XCTAssertEqual(second["version"] as? Int, 2)
+        let history = try tool("loom_history", "{\"id\": \"components\"}", in: repo)
+        XCTAssertEqual(history["current"] as? Int, 2)
+        XCTAssertEqual((history["versions"] as? [[String: Any]])?.compactMap { $0["version"] as? Int }, [0, 1, 2])
+
+        let undone = try tool("loom_undo", "{\"id\": \"components\"}", in: repo)
+        XCTAssertEqual(undone["version"] as? Int, 1)
+        XCTAssertEqual(try tool("loom_read_components", in: repo)["source"] as? String, firstSource)
+
+        let reverted = try tool("loom_revert_components", in: repo)
+        XCTAssertEqual(reverted["version"] as? Int, 0)
+        XCTAssertEqual(reverted["canUndo"] as? Bool, false)
+        XCTAssertEqual(reverted["canRedo"] as? Bool, true)
+        XCTAssertEqual(try tool("loom_read_components", in: repo)["source"] as? String, "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("overrides/components.loom").path))
+
+        let redone = try tool("loom_redo", "{\"id\": \"components\", \"steps\": 2}", in: repo)
+        XCTAssertEqual(redone["version"] as? Int, 2)
+        XCTAssertEqual(try tool("loom_read_components", in: repo)["source"] as? String, secondSource)
+    }
+
+    func testEditingToolsRejectInvalidIdsAndCreateFreshOverridesFolder() throws {
+        let repo = try makeRepository()
+        try write("secret.loom", "Text(\"secret\")\n", in: repo)
+        for id in ["../secret", "..\\secret", "shop.gone", "components"] {
+            XCTAssertEqual(try failure("loom_write_screen", try json(["id": id, "source": "Text(\"a\")"]), in: repo), "unknown screen \(id); see loom_list_screens")
+            XCTAssertEqual(try failure("loom_edit_screen", try json(["id": id, "edits": [["old": "a", "new": "b"]]]), in: repo), "unknown screen \(id); see loom_list_screens")
+            XCTAssertEqual(try failure("loom_revert_screen", try json(["id": id]), in: repo), "unknown screen \(id); see loom_list_screens")
+        }
+        for id in ["../secret", "..\\secret", "shop.gone"] {
+            XCTAssertEqual(try failure("loom_history", try json(["id": id]), in: repo), "unknown screen \(id); see loom_list_screens")
+            XCTAssertEqual(try failure("loom_undo", try json(["id": id]), in: repo), "unknown screen \(id); see loom_list_screens")
+            XCTAssertEqual(try failure("loom_redo", try json(["id": id]), in: repo), "unknown screen \(id); see loom_list_screens")
+            XCTAssertEqual(try failure("loom_goto", try json(["id": id, "version": 0]), in: repo), "unknown screen \(id); see loom_list_screens")
+        }
+
+        let coffee = home.replacingOccurrences(of: "\"Tea\"", with: "\"Coffee\"")
+        let fresh = LoomPortableCommandLine.run(["loomc", "tool", "loom_write_screen", try json(["id": "shop.home", "source": coffee]), "--repo", ".", "--overrides", "fresh_overrides"], host: profile, currentDirectory: repo)
+        XCTAssertEqual(fresh.exitCode, 0, fresh.stdout)
+        XCTAssertEqual(try String(contentsOf: repo.appendingPathComponent("fresh_overrides/shop.home.loom"), encoding: .utf8), coffee)
+    }
+
+    func testSubclassWriteDraftOverridesEditingHostDefault() throws {
+        final class DraftHost: LoomEditingDirectoryHost {
+            var storedDrafts: [String: String] = [:]
+            override func draft(of id: String) -> String? { storedDrafts[id] }
+            override func writeDraft(id: String, source: String) -> Bool {
+                storedDrafts[id] = source
+                return true
+            }
+        }
+        let repo = try makeRepository()
+        let saved = (LoomCompilation.compile, LoomCompilation.compileWithModules)
+        LoomCompilation.useCompiler { _ in nil }
+        defer { (LoomCompilation.compile, LoomCompilation.compileWithModules) = saved }
+        let overrides = repo.appendingPathComponent("overrides")
+        let homeURL = repo.appendingPathComponent(screenPath("shop.home"))
+        var context = LoomUIContext(theme: .light, localize: { $0 })
+        context.libraries = LoomPortableCheck.buildRegistry(profile: profile, libraries: [])
+        let host = DraftHost(resolver: LoomScreenResolver(directory: overrides, prelude: profile.prelude),
+                             bundled: { ["shop.home": homeURL] }, overrides: overrides, vocabulary: .init(),
+                             context: { context }, strings: { [:] })
+        let tools = LoomEditingTools(editing: host)
+        let edited = home.replacingOccurrences(of: "\"Tea\"", with: "\"Latte\"")
+        let drafted = tools.call("loom_write_screen", ["id": "shop.home", "source": edited])
+        XCTAssertEqual(drafted["ok"] as? Bool, true, "\(drafted)")
+        XCTAssertEqual(drafted["draft"] as? Bool, true, "\(drafted)")
+        XCTAssertEqual(drafted["installed"] as? Bool, false, "\(drafted)")
+        XCTAssertEqual(host.storedDrafts["shop.home"], edited)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: overrides.appendingPathComponent("shop.home.loom").path))
+
+        let applied = tools.call("loom_write_screen", ["id": "shop.home", "source": edited, "apply": true])
+        XCTAssertEqual(applied["ok"] as? Bool, true, "\(applied)")
+        XCTAssertEqual(applied["version"] as? Int, 1, "\(applied)")
+        XCTAssertEqual(try String(contentsOf: overrides.appendingPathComponent("shop.home.loom"), encoding: .utf8), edited)
     }
 }
