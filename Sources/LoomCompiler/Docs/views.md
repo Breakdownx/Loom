@@ -67,6 +67,27 @@ A theme image, else an SF Symbol tinted with the foreground colour; without a fr
 - `sampling("nearest" / "linear" / "trilinear")` picks how Core Animation filters the bitmap when it is drawn larger or smaller than its pixels; the default is `linear`, as on a plain `CALayer`. `trilinear` adds mipmaps when shrinking. On `Media` it applies to the host's layer.
 - `checkmark("selectedName").selected(on)` overlays a selection checkmark that pops in and out.
 
+#### Picture size
+
+Host-loaded pictures (avatars, photos, thumbnails, remote URLs) arrive asynchronously. Without a size or a placeholder the view starts at zero and flashes or shifts surrounding views when the bitmap arrives. `loomc check` warns when a host-loaded `Image` lacks width, height, or both:
+
+Wrong, the picture starts at zero height and pushes rows down when it loads:
+
+    VStack {
+        Image("photo:42")
+        Image(row.photo).fillWidth()
+    }
+
+Right, reserve both axes directly, with an aspect ratio, or with a sized `ZStack` placeholder:
+
+    VStack {
+        Image("photo:42").frame(width: 120, height: 90)
+        Image(row.photo).fillWidth().aspect(16 / 9)
+        ZStack { Rect().fill(.surface).frame(width: 120, height: 90); Image(row.photo) }
+    }
+
+Icons and SF Symbols (`.symbol`, `.color`, `.tint`, `.checkmark`, `"theme:…"`, `"icon.…"`), hidden views, and `.holdsFirst()` stay quiet.
+
 ## Shapes and drawings
 
 ### Rect, Circle

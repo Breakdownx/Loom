@@ -21,6 +21,7 @@ Messages from `loomc` and surprises at run time, each with its cause and fix. Re
 | A loop warning about records without an id | Rows that move or animate need a stable key | `for item in list key item.id` |
 | `… in every row of a List` | Glass, a backdrop, `blur`, `shadow(path: false)` or an animated shader is drawn again for each visible row | The replacement in the message (the `lists` topic, Effects in rows) |
 | `This list row changes height … when its appearance request returns` | The row is shorter or taller while it loads, so the rows around it move | One height for both states ([Rows that wait for a request](#rows-that-wait-for-a-request)) |
+| `a picture without a size/width/height or a placeholder` | A host-loaded `Image` has no reserved size on one or both axes and no sized `ZStack` placeholder | Give it `.frame(width: …, height: …)`, `.fillWidth().aspect(…)`, or a sized `ZStack` placeholder (the `views` topic, Picture size) |
 | `Button takes ("title") { actions } or { label views }.onTap { actions }, not two blocks` | The SwiftUI form `Button { action } { label }` | Use one of the two forms |
 | `send(…) is emit(…), which needs an event name …` | A function of your own is named `send` | Rename it (`sendDraft`) |
 | `unknown action modifier .onScrollGeometryChange: …` (also `.task`, `.onSubmit`) | SwiftUI events that do not reach a document | The `start` topic, What a document cannot see or do |

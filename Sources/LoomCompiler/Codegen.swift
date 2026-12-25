@@ -740,6 +740,7 @@ struct Codegen {
         }
         if performanceChecks {
             warnAboutCheckedRows(root, written: dynamicRepeatWarnings.isEmpty ? [] : Codegen.writtenSlots(actions), state: state, sources: sources)
+            warnAboutUnsizedPictures(root)
         } else if !dynamicRepeatWarnings.isEmpty { warnAboutEagerRepeats(root, written: Codegen.writtenSlots(actions)) }
         if !unscrolledLists.isEmpty { warnAboutUnscrolledLists(root) }
         let snapsPixels = nodes.contains { $0.props.contains { $0.key == .pixelSnap } }

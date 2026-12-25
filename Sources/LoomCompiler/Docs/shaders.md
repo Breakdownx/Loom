@@ -353,7 +353,7 @@ state finishStart = 0.0
 state finishFrom = 0.0
 let starts = map(range(24), (i) => 0.1 + 0.02 * (i % 6) + 0.05 * floor(i / 6))
 func warp() = finishing ? ["since": finishStart, "from": finishFrom, "to": 2.1, "duration": 0.15, "curve": [0.333333, 0, 0.666667, 1]] : ["since": openingStart]
-Image("avatar").layerEffect("mosaic", [6, 4], 0.08, [2, 4], [0.5, 0.5], textures: [["values": starts, "width": 6, "height": 4]], animated: true, clock: warp())
+Image("avatar").frame(width: 60, height: 42).layerEffect("mosaic", [6, 4], 0.08, [2, 4], [0.5, 0.5], textures: [["values": starts, "width": 6, "height": 4]], animated: true, clock: warp())
 ```
 
 `animatesArgs: true` lets arguments follow the view's `.animation`: a colour set cross-fades and a number eases instead of jumping. Nothing is computed for shaders without these fields.

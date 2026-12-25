@@ -278,4 +278,25 @@ final class PortableCheckTests: XCTestCase {
         XCTAssertEqual(missing.exitCode, 1)
         XCTAssertTrue(missing.stderr.contains("screen or path not found"))
     }
+
+    func testCheckReportsUnsizedPictureAndAcceptsSizedOne() throws {
+        let folder = try makeDirectory()
+        _ = try write("bad.loom", "VStack {\n    Image(\"photo:1\")\n}\n", in: folder)
+        _ = try write("good.loom", "VStack {\n    Image(\"photo:1\").frame(width: 120, height: 90)\n}\n", in: folder)
+
+        let bad = LoomPortableCommandLine.run(["loomc", "check", "bad.loom", "--json"], currentDirectory: folder)
+        XCTAssertEqual(bad.exitCode, 0, bad.stdout + bad.stderr)
+        let badPayload = try parseJSON(bad.stdout)
+        let badIssues = try XCTUnwrap(badPayload["issues"] as? [[String: Any]])
+        XCTAssertEqual(badIssues.count, 1)
+        XCTAssertEqual(badIssues[0]["severity"] as? String, "warning")
+        XCTAssertEqual(badIssues[0]["line"] as? Int, 2)
+        XCTAssertTrue((badIssues[0]["message"] as? String)?.hasPrefix("a picture without a size or a placeholder") == true)
+
+        let good = LoomPortableCommandLine.run(["loomc", "check", "good.loom", "--json"], currentDirectory: folder)
+        XCTAssertEqual(good.exitCode, 0, good.stdout + good.stderr)
+        let goodPayload = try parseJSON(good.stdout)
+        let goodIssues = try XCTUnwrap(goodPayload["issues"] as? [[String: Any]])
+        XCTAssertTrue(goodIssues.isEmpty, "\(goodIssues)")
+    }
 }
