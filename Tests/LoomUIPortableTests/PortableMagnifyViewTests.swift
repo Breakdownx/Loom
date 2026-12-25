@@ -161,5 +161,51 @@ final class PortableMagnifyViewTests: XCTestCase {
         XCTAssertEqual(zoom.magnify, 1)
         XCTAssertEqual(other.frame.midX, 100, accuracy: 1)
     }
+
+    func testRemovingFromWindowStopsAnActiveGlide() {
+        zoom.zoomIn()
+        XCTAssertTrue(LoomHostMotion.isRunning(in: window))
+        let before = content.frame
+        zoom.removeFromSuperview()
+        XCTAssertFalse(LoomHostMotion.isRunning(in: window))
+        pass(1)
+        XCTAssertEqual(content.frame, before)
+    }
+
+    func testReleaseWithoutHandlerForwardsMouseUpToNextResponder() {
+        final class ReleaseCatcher: LoomHostView {
+            var releases = 0
+            override func mouseUp(with event: LoomInputEvent) {
+                releases += 1
+            }
+        }
+        let parent = ReleaseCatcher(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        zoom.removeFromSuperview()
+        window.root.addSubview(parent)
+        parent.addSubview(zoom)
+        zoom.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+        zoom.onRelease = nil
+        XCTAssertTrue(send(.primaryDown, at: CGPoint(x: 100, y: 100)))
+        XCTAssertTrue(send(.primaryUp, at: CGPoint(x: 100, y: 100)))
+        XCTAssertEqual(parent.releases, 1)
+        zoom.onRelease = { _ in }
+        XCTAssertTrue(send(.primaryDown, at: CGPoint(x: 100, y: 100)))
+        XCTAssertTrue(send(.primaryUp, at: CGPoint(x: 100, y: 100)))
+        XCTAssertEqual(parent.releases, 1)
+    }
+
+    func testMouseInContentAndContentSizeRefocus() {
+        window.mouseLocationOutsideOfEventStream = CGPoint(x: 100, y: 100)
+        XCTAssertTrue(zoom.mouseInContent)
+        window.mouseLocationOutsideOfEventStream = CGPoint(x: 10, y: 10)
+        XCTAssertFalse(zoom.mouseInContent)
+        zoom.zoomIn()
+        zoom.contentSize = CGSize(width: 60, height: 40)
+        XCTAssertFalse(LoomHostMotion.isRunning(in: window))
+        XCTAssertEqual(content.frame.midX, 100, accuracy: 1)
+        XCTAssertEqual(content.frame.midY, 100, accuracy: 1)
+        zoom.removeFromSuperview()
+        XCTAssertFalse(zoom.mouseInContent)
+    }
 }
 #endif
