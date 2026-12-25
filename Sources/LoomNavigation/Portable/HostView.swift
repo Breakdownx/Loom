@@ -768,4 +768,27 @@ package extension LoomHostWindow {
 public extension LoomHost {
     var hostView: LoomHostView? { self as? LoomHostView }
 }
+
+public typealias LoomStageView = LoomHostView
+
+package extension LoomHost {
+    var stageOpacity: Float {
+        get { hostView.map { Float($0.alphaValue) } ?? 1 }
+        set { hostView?.alphaValue = CGFloat(newValue) }
+    }
+
+    var isPlaced: Bool { hostView?.superview != nil }
+
+    func moveOnStage(to origin: CGPoint) { frame.origin = origin }
+}
+
+extension LoomHost {
+    var stageView: LoomHostView? { hostView }
+}
+
+extension LoomHostView {
+    var hasStageLayer: Bool { true }
+    func prepareStageReveal(_ attach: () -> Void) -> () -> Void { attach(); return {} }
+    func makeStageUnderlay(in _: CGRect) -> LoomHostLayer? { nil }
+}
 #endif

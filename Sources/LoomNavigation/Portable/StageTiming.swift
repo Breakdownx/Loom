@@ -48,10 +48,31 @@ public extension ContainedViewLayoutTransition {
 
 typealias LoomStageTransaction = LoomLayerTransactions<LoomImmediateTransaction>
 #else
+import Foundation
 import LoomCoreAnimation
 import LoomCoreAnimationCA
 
+public typealias LoomStageView = LoomCoreAnimationCA.LoomStageView
 public typealias LoomStageCurve = CAMediaTimingFunctionName
 public typealias LoomStageTiming = CAMediaTimingFunction
 typealias LoomStageTransaction = LoomLayerTransactions<CATransaction>
+
+extension CAMediaTimingFunctionName {
+    var kind: LoomAnimationTiming.Kind {
+        self == .spring ? .spring(mass: 3, stiffness: 1000, damping: 500, springDuration: 0.5) : .timing(rawValue)
+    }
+}
+
+extension CAMediaTimingFunction {
+    var kind: LoomAnimationTiming.Kind {
+        var first: [Float] = [0, 0], second: [Float] = [0, 0]
+        getControlPoint(at: 1, values: &first)
+        getControlPoint(at: 2, values: &second)
+        return .bezier(Double(first[0]), Double(first[1]), Double(second[0]), Double(second[1]))
+    }
+
+    static func navigation(duration: TimeInterval) -> LoomAnimationTiming.Kind {
+        NavigationLayout.timing(duration: duration).kind
+    }
+}
 #endif
