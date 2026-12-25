@@ -53,22 +53,44 @@ final class HostShell: WindowsBrowserShell {
 }
 
 final class HostSessionEvents: WindowsSessionBus {
-    private static let lock = NSLock()
+    private static let handlersLock = NSLock()
+    private static let watchLock = NSLock()
     private static var lastID = 0
     private static var handlers: [Int: (WindowsSessionSignal, @escaping () -> Void) -> Void] = [:]
 
     func observe(_ handler: @escaping (WindowsSessionSignal, @escaping () -> Void) -> Void) -> PlatformObservation {
-        let id = Self.lock.withLock { () -> Int in
-            Self.lastID += 1
-            Self.handlers[Self.lastID] = handler
-            return Self.lastID
+        let id = Self.watchLock.withLock { () -> Int in
+            let id = Self.handlersLock.withLock { () -> Int in
+                Self.lastID += 1
+                Self.handlers[Self.lastID] = handler
+                return Self.lastID
+            }
+            _ = loom_workspace_observe { HostSessionEvents.receive(kind: $0, value: $1) }
+            return id
         }
-        loom_workspace_observe { HostSessionEvents.changed(sleeping: $0) }
-        return PlatformBlockObservation { Self.lock.withLock { Self.handlers[id] = nil } }
+        return PlatformBlockObservation {
+            Self.watchLock.withLock {
+                let empty = Self.handlersLock.withLock { () -> Bool in
+                    Self.handlers[id] = nil
+                    return Self.handlers.isEmpty
+                }
+                if empty { loom_workspace_stop() }
+            }
+        }
     }
 
-    static func changed(sleeping: Bool) {
-        for handler in lock.withLock({ Array(handlers.values) }) { handler(sleeping ? .suspend : .resume, {}) }
+    static func signal(kind: UInt32, value: UInt32) -> WindowsSessionSignal? {
+        switch kind {
+        case 0: return WindowsSessionSignal.powerBroadcast(wParam: value)
+        case 1: return WindowsSessionSignal.powerBroadcast(wParam: 0x8013, displayPowerState: value)
+        case 2: return WindowsSessionSignal.sessionChange(wParam: value)
+        default: return nil
+        }
+    }
+
+    static func receive(kind: UInt32, value: UInt32) {
+        guard let signal = signal(kind: kind, value: value) else { return }
+        for handler in handlersLock.withLock({ Array(handlers.values) }) { handler(signal, {}) }
     }
 }
 #endif

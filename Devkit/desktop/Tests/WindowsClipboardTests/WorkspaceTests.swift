@@ -91,12 +91,86 @@ final class WorkspaceTests: XCTestCase {
             events.append("wake")
             woke.fulfill()
         }
-        HostSessionEvents.changed(sleeping: true)
-        HostSessionEvents.changed(sleeping: false)
+        HostSessionEvents.receive(kind: 0, value: 0x0004)
+        HostSessionEvents.receive(kind: 0, value: 0x0007)
         wait(for: [woke], timeout: 10)
         XCTAssertEqual(events, ["sleep", "wake"])
         sleep.cancel()
         wake.cancel()
+    }
+
+    func testLockAndRemoteSessionReachTheObserversOnTheMainThread() {
+        let workspace = self.workspace
+        var events: [PlatformWorkspaceEvent] = []
+        let done = expectation(description: "session")
+        done.expectedFulfillmentCount = 8
+        let observed: [PlatformWorkspaceEvent] = [
+            .screenDidLock, .screenDidUnlock,
+            .sessionDidResignActive, .sessionDidBecomeActive,
+        ]
+        let observations = observed.map { event in
+            workspace.observe(event) {
+                XCTAssertTrue(Thread.isMainThread)
+                events.append(event)
+                done.fulfill()
+            }
+        }
+        HostSessionEvents.receive(kind: 2, value: 0x7)
+        XCTAssertEqual(workspace.isScreenLocked, true)
+        HostSessionEvents.receive(kind: 2, value: 0x8)
+        XCTAssertEqual(workspace.isScreenLocked, false)
+        HostSessionEvents.receive(kind: 2, value: 0x4)
+        HostSessionEvents.receive(kind: 2, value: 0x3)
+        HostSessionEvents.receive(kind: 2, value: 0x2)
+        HostSessionEvents.receive(kind: 2, value: 0x1)
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(events, [
+            .screenDidLock, .sessionDidResignActive,
+            .screenDidUnlock, .sessionDidBecomeActive,
+            .sessionDidResignActive, .sessionDidBecomeActive,
+            .sessionDidResignActive, .sessionDidBecomeActive,
+        ])
+        observations.forEach { $0.cancel() }
+    }
+
+    func testDisplayPowerReachesTheObserversOnTheMainThread() {
+        let workspace = self.workspace
+        var events: [PlatformWorkspaceEvent] = []
+        let done = expectation(description: "display")
+        let sleep = workspace.observe(.screensDidSleep) {
+            XCTAssertTrue(Thread.isMainThread)
+            events.append(.screensDidSleep)
+        }
+        let wake = workspace.observe(.screensDidWake) {
+            XCTAssertTrue(Thread.isMainThread)
+            events.append(.screensDidWake)
+        }
+        HostSessionEvents.receive(kind: 1, value: 1)
+        HostSessionEvents.receive(kind: 1, value: 0)
+        HostSessionEvents.receive(kind: 1, value: 1)
+        DispatchQueue.main.async { done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(Array(events.suffix(2)), [.screensDidSleep, .screensDidWake])
+        sleep.cancel()
+        wake.cancel()
+    }
+
+    func testSessionSignalDecodingIgnoresUnknownKindsAndValues() {
+        XCTAssertEqual(HostSessionEvents.signal(kind: 0, value: 0x0004), .suspend)
+        XCTAssertEqual(HostSessionEvents.signal(kind: 0, value: 0x0007), .resume)
+        XCTAssertEqual(HostSessionEvents.signal(kind: 0, value: 0x0012), .resume)
+        XCTAssertEqual(HostSessionEvents.signal(kind: 1, value: 0), .displayPower(on: false))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 1, value: 1), .displayPower(on: true))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 1, value: 2), .displayPower(on: true))
+        XCTAssertNil(HostSessionEvents.signal(kind: 1, value: 3))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 2, value: 0x1), .sessionConnected(true))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 2, value: 0x2), .sessionConnected(false))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 2, value: 0x3), .sessionConnected(true))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 2, value: 0x4), .sessionConnected(false))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 2, value: 0x7), .sessionLocked(true))
+        XCTAssertEqual(HostSessionEvents.signal(kind: 2, value: 0x8), .sessionLocked(false))
+        XCTAssertNil(HostSessionEvents.signal(kind: 2, value: 0x5))
+        XCTAssertNil(HostSessionEvents.signal(kind: 9, value: 0))
     }
 }
 #endif

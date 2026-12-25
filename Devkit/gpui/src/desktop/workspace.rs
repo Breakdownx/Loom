@@ -1,10 +1,13 @@
 use super::dialogs::emit;
 use gpui::App;
+use loom_win32_shell::session::{SessionEvent, SessionWatch};
 use safer_ffi::prelude::*;
 use std::{
-    cell::Cell,
     collections::HashMap,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::Duration,
 };
@@ -12,8 +15,34 @@ use winsafe::{CoInitializeEx, SHELLEXECUTEINFO, ShellExecuteEx, co};
 
 pub(super) const PATIENCE: Duration = Duration::from_secs(1);
 
-thread_local! {
-    static SLEEPING: Cell<Option<extern "C" fn(bool)>> = const { Cell::new(None) };
+const EVENT_POWER: u32 = 0;
+const EVENT_DISPLAY: u32 = 1;
+const EVENT_SESSION: u32 = 2;
+const PBT_APMSUSPEND: u32 = 0x0004;
+const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+
+type SessionCallback = extern "C" fn(u32, u32);
+
+static SESSION_CALLBACK: Mutex<Option<SessionCallback>> = Mutex::new(None);
+static SESSION_WATCH: Mutex<Option<SessionWatch>> = Mutex::new(None);
+
+fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn emit_session(kind: u32, value: u32) {
+    let callback = *lock(&SESSION_CALLBACK);
+    if let Some(callback) = callback {
+        callback(kind, value);
+    }
+}
+
+fn forward_session_event(event: SessionEvent) {
+    match event {
+        SessionEvent::PowerBroadcast(code) => emit_session(EVENT_POWER, code),
+        SessionEvent::DisplayPower(state) => emit_session(EVENT_DISPLAY, state),
+        SessionEvent::SessionChange(code) => emit_session(EVENT_SESSION, code),
+    }
 }
 
 pub(super) fn lines(paths: &str) -> Vec<String> {
@@ -46,18 +75,28 @@ fn recycle(paths: &[String]) -> (Vec<String>, bool) {
 }
 
 pub fn watch(cx: &mut App) {
-    let report = |sleeping| move |_: &mut App| {
-        if let Some(changed) = SLEEPING.get() {
-            changed(sleeping);
-        }
+    let report = |code| move |_: &mut App| {
+        emit_session(EVENT_POWER, code);
     };
-    cx.on_system_sleep(report(true)).detach();
-    cx.on_system_wake(report(false)).detach();
+    cx.on_system_sleep(report(PBT_APMSUSPEND)).detach();
+    cx.on_system_wake(report(PBT_APMRESUMESUSPEND)).detach();
 }
 
 #[ffi_export]
-pub fn loom_workspace_observe(sleeping: extern "C" fn(bool)) {
-    SLEEPING.set(Some(sleeping));
+pub fn loom_workspace_observe(event: extern "C" fn(u32, u32)) -> bool {
+    let mut watch = lock(&SESSION_WATCH);
+    *lock(&SESSION_CALLBACK) = Some(event);
+    if watch.is_none() {
+        *watch = SessionWatch::start(forward_session_event);
+    }
+    watch.is_some()
+}
+
+#[ffi_export]
+pub fn loom_workspace_stop() {
+    *lock(&SESSION_CALLBACK) = None;
+    let previous = lock(&SESSION_WATCH).take();
+    drop(previous);
 }
 
 #[ffi_export]
@@ -191,5 +230,55 @@ mod tests {
     fn web_links_have_a_program_and_unknown_schemes_have_none() {
         assert!(loom_win32_shell::program("https").is_some_and(|program| !program.is_empty() && program != "https"));
         assert_eq!(loom_win32_shell::program("loom-unknown"), None);
+    }
+
+    #[test]
+    fn workspace_observer_forwards_session_and_power_events_until_stopped() {
+        static EVENTS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+        extern "C" fn record(kind: u32, value: u32) {
+            EVENTS.lock().unwrap().push((kind, value));
+        }
+
+        let _guard = crate::desktop::media::tests::exclusive();
+        loom_workspace_stop();
+        EVENTS.lock().unwrap().clear();
+        assert!(loom_workspace_observe(record));
+        EVENTS.lock().unwrap().clear();
+
+        for event in [
+            SessionEvent::SessionChange(0x7),
+            SessionEvent::SessionChange(0x8),
+            SessionEvent::SessionChange(0x4),
+            SessionEvent::SessionChange(0x3),
+            SessionEvent::PowerBroadcast(PBT_APMSUSPEND),
+            SessionEvent::PowerBroadcast(PBT_APMRESUMESUSPEND),
+            SessionEvent::DisplayPower(0),
+            SessionEvent::DisplayPower(1),
+        ] {
+            forward_session_event(event);
+        }
+
+        loom_workspace_stop();
+        assert!(lock(&SESSION_WATCH).is_none());
+        forward_session_event(SessionEvent::SessionChange(0x7));
+
+        let expected = [
+            (EVENT_SESSION, 0x7),
+            (EVENT_SESSION, 0x8),
+            (EVENT_SESSION, 0x4),
+            (EVENT_SESSION, 0x3),
+            (EVENT_POWER, PBT_APMSUSPEND),
+            (EVENT_POWER, PBT_APMRESUMESUSPEND),
+            (EVENT_DISPLAY, 0),
+            (EVENT_DISPLAY, 1),
+        ];
+        let seen = EVENTS.lock().unwrap().clone();
+        let trimmed = if seen.len() == expected.len() + 1 && seen[0].0 == EVENT_DISPLAY {
+            &seen[1..]
+        } else {
+            &seen[..]
+        };
+        assert_eq!(trimmed, expected);
     }
 }

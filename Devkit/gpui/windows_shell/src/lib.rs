@@ -8,6 +8,7 @@ pub mod passkey_creation;
 pub mod preview;
 pub mod raw_input;
 pub mod resources;
+pub mod session;
 pub mod speech;
 pub mod text;
 pub mod web;
