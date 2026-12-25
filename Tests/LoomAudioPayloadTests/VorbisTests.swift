@@ -170,4 +170,70 @@ final class VorbisTests: XCTestCase {
         reject(long, .limitExceeded, limits: LoomAudioLimits(maxFileBytes: long.count, maxSeconds: 60, maxPayloadBytes: frames * 4 + 15))
         XCTAssertNoThrow(try decode(long, limits: LoomAudioLimits(maxFileBytes: long.count, maxSeconds: 60, maxPayloadBytes: frames * 4 + 16)))
     }
+
+    func testBitReaderSkipsAcrossBoundariesAndPastEnd() {
+        let bytes: [UInt8] = [0xaa, 0x55, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33]
+        var bits = VorbisBits(bytes, 0..<bytes.count)
+        XCTAssertEqual(bits.read(0), 0)
+        XCTAssertEqual(bits.read(8), 0xaa)
+        bits.skip(3)
+        XCTAssertEqual(bits.read(5), 0x55 >> 3)
+        XCTAssertEqual(bits.read(32), 0x7856_3412)
+        bits.skip(40)
+        XCTAssertEqual(bits.left, 16)
+        XCTAssertEqual(bits.read(16), 0x3322)
+        XCTAssertEqual(bits.left, 0)
+        bits.skip(7)
+        XCTAssertEqual(bits.left, -7)
+        XCTAssertEqual(bits.read(4), 0)
+        XCTAssertEqual(bits.left, -11)
+        var short = VorbisBits([0x5a, 0xa5], 0..<2)
+        short.skip(96)
+        XCTAssertEqual(short.left, -80)
+        short.skip(5)
+        XCTAssertEqual(short.left, -85)
+    }
+
+    func testSparseValueBooksCompactUsedEntries() throws {
+        var sharedBits = VorbisBuilder(), room = VorbisBook.room()
+        sharedBits.book(dimensions: 2, lengths: [0, 1, 0, 2, 0, 0, 2, 0, 0], values: (1, [1, 4, 7], false))
+        var sharedFields = VorbisBits(sharedBits.bytes, 0..<sharedBits.bytes.count)
+        let shared = try VorbisBook(&sharedFields, room: &room)
+        XCTAssertTrue(shared.hasValues)
+        XCTAssertEqual(shared.values.count, 6)
+        var probe = VorbisBits([0b0000_1101, 0, 0, 0], 0..<4)
+        let first = try XCTUnwrap(shared.decode(&probe))
+        let second = try XCTUnwrap(shared.decode(&probe))
+        let third = try XCTUnwrap(shared.decode(&probe))
+        let step: Float = 1 / 16, least: Float = -3 / 16
+        XCTAssertEqual(Array(shared.values[(first * 2)..<(first * 2 + 2)]), [least + 1 * step, least + 4 * step])
+        XCTAssertEqual(Array(shared.values[(second * 2)..<(second * 2 + 2)]), [least + 1 * step, least + 7 * step])
+        XCTAssertEqual(Array(shared.values[(third * 2)..<(third * 2 + 2)]), [least + 4 * step, least + 1 * step])
+
+        var directBits = VorbisBuilder()
+        directBits.book(dimensions: 2, lengths: [0, 1, 0, 1], values: (2, [1, 2, 3, 4, 5, 6, 7, 8], true))
+        var directFields = VorbisBits(directBits.bytes, 0..<directBits.bytes.count)
+        let direct = try VorbisBook(&directFields, room: &room)
+        XCTAssertEqual(direct.values.count, 4)
+        var directProbe = VorbisBits([0b0000_0010, 0, 0, 0], 0..<4)
+        let d0 = try XCTUnwrap(direct.decode(&directProbe))
+        let d1 = try XCTUnwrap(direct.decode(&directProbe))
+        let e00 = least + 3 * step
+        let e10 = least + 7 * step
+        XCTAssertEqual(Array(direct.values[(d0 * 2)..<(d0 * 2 + 2)]), [e00, e00 + least + 4 * step])
+        XCTAssertEqual(Array(direct.values[(d1 * 2)..<(d1 * 2 + 2)]), [e10, e10 + least + 8 * step])
+    }
+
+    func testOggChecksumCoversEveryTailRemainder() throws {
+        let headers = [VorbisBuilder.header(), VorbisBuilder.comment, VorbisBuilder.setup()]
+        for extra in 0..<4 {
+            let sound = VorbisBuilder.sound(mode: 0, isLong: false, [UInt8](repeating: 0x3c, count: 10 + extra))
+            let bytes = OggBuilder.file(headers + [sound, sound], frames: VorbisBuilder.frames([sound, sound]), perPage: 1)
+            let decoded = try decode(bytes)
+            XCTAssertGreaterThan(decoded.frames, 0)
+            var bad = bytes
+            bad[bytes.count - 1] ^= 1
+            reject(bad)
+        }
+    }
 }

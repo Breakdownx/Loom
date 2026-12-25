@@ -1,44 +1,98 @@
 struct VorbisBits {
     private let bytes: [UInt8]
-    private let end: Int
-    private var position: Int
+    private let endByte: Int
+    private var nextByte: Int
+    var buffer: UInt64
+    var buffered: Int
 
-    var left: Int { end &- position }
+    var left: Int { (endByte &- nextByte) &* 8 &+ buffered }
 
     init(_ bytes: [UInt8], _ range: Range<Int>) {
         self.bytes = bytes
-        end = range.upperBound * 8
-        position = range.lowerBound * 8
+        endByte = range.upperBound
+        nextByte = range.lowerBound
+        buffer = 0
+        buffered = 0
+        refill()
     }
 
     @inline(__always)
-    var window: UInt64 {
-        let start = position &>> 3
-        guard left >= 64, start >= 0, start < bytes.count - 7 else { return lastWindow() }
-        let word = UInt64(bytes[start])
-            | UInt64(bytes[start &+ 1]) << 8
-            | UInt64(bytes[start &+ 2]) << 16
-            | UInt64(bytes[start &+ 3]) << 24
-            | UInt64(bytes[start &+ 4]) << 32
-            | UInt64(bytes[start &+ 5]) << 40
-            | UInt64(bytes[start &+ 6]) << 48
-            | UInt64(bytes[start &+ 7]) << 56
-        return word &>> UInt64(truncatingIfNeeded: position & 7)
+    mutating func refill() {
+        if buffered >= 32 { return }
+        if nextByte &+ 4 <= endByte {
+            let word = UInt64(bytes[nextByte])
+                | UInt64(bytes[nextByte &+ 1]) << 8
+                | UInt64(bytes[nextByte &+ 2]) << 16
+                | UInt64(bytes[nextByte &+ 3]) << 24
+            buffer |= word &<< UInt64(truncatingIfNeeded: buffered)
+            nextByte &+= 4
+            buffered &+= 32
+        } else {
+            refillTail()
+        }
     }
 
     @inline(never)
-    private func lastWindow() -> UInt64 {
-        guard left > 0 else { return 0 }
-        return bytes[(position / 8)..<min(position / 8 + 8, end / 8)].reversed().reduce(0) { $0 << 8 | UInt64($1) } >> UInt64(position % 8)
+    private mutating func refillTail() {
+        guard buffered >= 0 else { return }
+        while buffered < 56 && nextByte < endByte {
+            buffer |= UInt64(bytes[nextByte]) &<< UInt64(truncatingIfNeeded: buffered)
+            nextByte &+= 1
+            buffered &+= 8
+        }
     }
 
     @inline(__always)
-    mutating func skip(_ count: Int) { position += count }
+    mutating func consume(_ count: Int) {
+        buffer &>>= UInt64(truncatingIfNeeded: count)
+        buffered &-= count
+        if buffered < 0 { buffer = 0 }
+    }
+
+    @inline(__always)
+    mutating func skip(_ count: Int) {
+        if count <= buffered {
+            buffer &>>= UInt64(truncatingIfNeeded: count)
+            buffered &-= count
+        } else {
+            skipLarge(count)
+        }
+    }
+
+    @inline(never)
+    private mutating func skipLarge(_ count: Int) {
+        if buffered < 0 {
+            buffered &-= count
+            return
+        }
+        let drop = count &- buffered
+        let skipBytes = drop >> 3
+        let remBits = drop & 7
+        let availableBytes = endByte &- nextByte
+        if skipBytes > availableBytes {
+            buffered = availableBytes &* 8 &- drop
+            nextByte = endByte
+            buffer = 0
+            return
+        }
+        nextByte &+= skipBytes
+        buffer = 0
+        buffered = 0
+        refill()
+        if remBits <= buffered {
+            buffer &>>= UInt64(truncatingIfNeeded: remBits)
+            buffered &-= remBits
+        } else {
+            buffered &-= remBits
+            buffer = 0
+        }
+    }
 
     @inline(__always)
     mutating func read(_ count: Int) -> Int {
-        let value = Int(truncatingIfNeeded: window & (1 &<< UInt64(truncatingIfNeeded: count) &- 1))
-        skip(count)
+        refill()
+        let value = Int(truncatingIfNeeded: buffer & (1 &<< UInt64(truncatingIfNeeded: count) &- 1))
+        consume(count)
         return value
     }
 

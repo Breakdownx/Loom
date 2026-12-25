@@ -1,5 +1,12 @@
 import Foundation
 
+struct VorbisFloorScratch {
+    var active = false
+    var lines = [Int](repeating: 0, count: 65)
+    var curve: [Float] = []
+    var roots: [Double] = []
+}
+
 enum VorbisFloor {
     case curve(VorbisCurve)
     case lines(VorbisLines)
@@ -12,17 +19,20 @@ enum VorbisFloor {
         }
     }
 
-    func decode(_ bits: inout VorbisBits, books: [VorbisBook]) -> [Float]? {
+    func decode(_ bits: inout VorbisBits, books: [VorbisBook], into scratch: inout VorbisFloorScratch) -> Bool {
         switch self {
-        case .curve(let floor): return floor.decode(&bits, books: books)
-        case .lines(let floor): return floor.decode(&bits, books: books)
+        case .curve(let floor):
+            scratch.active = floor.decode(&bits, books: books, into: &scratch.curve)
+        case .lines(let floor):
+            scratch.active = floor.decode(&bits, books: books, into: &scratch.lines)
         }
+        return scratch.active
     }
 
-    func apply(_ shape: [Float], to spectrum: inout [Float], count: Int) {
+    func apply(_ scratch: inout VorbisFloorScratch, to spectrum: inout [Float], count: Int) {
         switch self {
-        case .curve(let floor): floor.apply(shape, to: &spectrum, count: count)
-        case .lines(let floor): floor.apply(shape, to: &spectrum, count: count)
+        case .curve(let floor): floor.apply(scratch.curve, roots: &scratch.roots, to: &spectrum, count: count)
+        case .lines(let floor): floor.apply(scratch.lines, to: &spectrum, count: count)
         }
     }
 }
@@ -45,6 +55,7 @@ struct VorbisCurve {
         let scale = Double(mapSize) / bark(Double(rate) / 2)
         maps = sizes.map { size in
             var places: [UInt16] = [], cosines: [SIMD8<Double>] = [], last = -1, count = 0
+            places.reserveCapacity(size / 2)
             for index in 0..<(size / 2) {
                 let place = min(mapSize - 1, Int(bark(Double(rate) * Double(index) / Double(size)) * scale))
                 if place != last {
@@ -58,36 +69,45 @@ struct VorbisCurve {
         }
     }
 
-    func decode(_ bits: inout VorbisBits, books: [VorbisBook]) -> [Float]? {
+    func decode(_ bits: inout VorbisBits, books: [VorbisBook], into shape: inout [Float]) -> Bool {
         let amplitude = bits.read(amplitudeWidth)
-        guard amplitude > 0, bits.left >= 0 else { return nil }
+        guard amplitude > 0, bits.left >= 0 else { return false }
         let choice = bits.read(VorbisBits.width(choices.count))
-        guard choices.indices.contains(choice) else { return nil }
+        guard choices.indices.contains(choice) else { return false }
         let book = books[choices[choice]]
-        var shape = [Float(amplitude) * Float(loudest) / Float(1 << amplitudeWidth - 1)], last: Float = 0
+        shape.removeAll(keepingCapacity: true)
+        shape.append(Float(amplitude) * Float(loudest) / Float(1 << amplitudeWidth - 1))
+        var last: Float = 0
         while shape.count <= order {
-            guard let entry = book.decode(&bits) else { return nil }
+            guard let entry = book.decode(&bits) else { return false }
             let start = entry * book.dimensions
-            for index in start..<(start + min(book.dimensions, order + 1 - shape.count)) { shape.append(book.values[index] + last) }
+            let end = start + min(book.dimensions, order + 1 - shape.count)
+            for index in start..<end { shape.append(book.values[index] + last) }
             last = shape[shape.count - 1]
         }
-        return shape
+        return true
     }
 
-    func apply(_ shape: [Float], to spectrum: inout [Float], count: Int) {
+    func apply(_ shape: [Float], roots: inout [Double], to spectrum: inout [Float], count: Int) {
         guard let map = maps.first(where: { $0.places.count == count }) else { return }
-        let gains = gains(at: map.cosines, shape.dropFirst().map { cos(Double($0)) }, amplitude: Double(shape[0]))
-        for index in 0..<count { spectrum[index] *= gains[Int(map.places[index])] }
+        roots.removeAll(keepingCapacity: true)
+        for index in 1..<shape.count { roots.append(cos(Double(shape[index]))) }
+        let gains = gains(at: map.cosines, roots, amplitude: Double(shape[0]))
+        let places = map.places
+        for index in 0..<count { spectrum[index] *= gains[Int(places[index])] }
     }
 
     private func gains(at cosines: [SIMD8<Double>], _ roots: [Double], amplitude: Double) -> [Float] {
-        var gains: [Float] = []
-        gains.reserveCapacity(cosines.count * 8)
+        var gains = [Float](repeating: 0, count: cosines.count * 8)
+        var out = 0
+        let loudestDouble = Double(loudest)
         for places in cosines {
             var parts = (SIMD8<Double>(repeating: 0.25), SIMD8<Double>(repeating: 0.25))
-            for index in stride(from: 0, to: order - 1, by: 2) {
-                let even = roots[index] - places, odd = roots[index + 1] - places
+            var index = 0
+            while index < order - 1 {
+                let even = roots[index] - places, odd = roots[index &+ 1] - places
                 parts = (parts.0 * even * even * 4, parts.1 * odd * odd * 4)
+                index &+= 2
             }
             if order.isMultiple(of: 2) {
                 parts = (parts.0 * (1 + places) * 2, parts.1 * (1 - places) * 2)
@@ -95,8 +115,11 @@ struct VorbisCurve {
                 let even = roots[order - 1] - places
                 parts = (parts.0 * even * even * 4, parts.1 * (1 - places * places) * 4)
             }
-            let levels = amplitude / (parts.0 + parts.1).squareRoot() - Double(loudest)
-            for lane in 0..<8 { gains.append(Float(exp(0.11512925 * levels[lane]))) }
+            let levels = amplitude / (parts.0 + parts.1).squareRoot() - loudestDouble
+            for lane in 0..<8 {
+                gains[out &+ lane] = Float(exp(0.11512925 * levels[lane]))
+            }
+            out &+= 8
         }
         return gains
     }
@@ -107,7 +130,7 @@ struct VorbisLines {
         let count: Int
         let width: Int
         let master: Int
-        let books: [Int?]
+        let books: [Int]
     }
 
     private static let mostPoints = 65
@@ -116,6 +139,8 @@ struct VorbisLines {
 
     private let parts: [Group]
     private let step: Int
+    private let range: Int
+    private let rangeWidth: Int
     private let points: [Int]
     private let order: [Int]
     private let neighbors: [(low: Int, high: Int)]
@@ -125,15 +150,17 @@ struct VorbisLines {
         var groups: [Group] = []
         for _ in 0..<((kinds.max() ?? -1) + 1) {
             let count = bits.read(3) + 1, width = bits.read(2), master = width > 0 ? bits.read(8) : 0
-            let choices = (0..<(1 << width)).map { _ -> Int? in
+            let choices = (0..<(1 << width)).map { _ -> Int in
                 let book = bits.read(8)
-                return book > 0 ? book - 1 : nil
+                return book > 0 ? book - 1 : -1
             }
-            guard width == 0 || books.indices.contains(master), choices.allSatisfy({ $0.map(books.indices.contains) ?? true }) else { throw LoomAudioPayloadError.badFormat }
+            guard width == 0 || books.indices.contains(master), choices.allSatisfy({ $0 < 0 || books.indices.contains($0) }) else { throw LoomAudioPayloadError.badFormat }
             groups.append(Group(count: count, width: width, master: master, books: choices))
         }
         parts = kinds.map { groups[$0] }
         step = bits.read(2) + 1
+        range = Self.ranges[step - 1]
+        rangeWidth = VorbisBits.width(range - 1)
         let width = bits.read(4)
         var points = [0, 1 << width]
         for part in parts { for _ in 0..<part.count { points.append(bits.read(width)) } }
@@ -147,75 +174,110 @@ struct VorbisLines {
         }
     }
 
-    func decode(_ bits: inout VorbisBits, books: [VorbisBook]) -> [Float]? {
-        guard bits.flag() else { return nil }
-        let range = Self.ranges[step - 1], width = VorbisBits.width(range - 1)
-        var heights = [bits.read(width), bits.read(width)]
+    func decode(_ bits: inout VorbisBits, books: [VorbisBook], into values: inout [Int]) -> Bool {
+        guard bits.flag() else { return false }
+        values[0] = bits.read(rangeWidth)
+        values[1] = bits.read(rangeWidth)
+        var count = 2
         for part in parts {
             var choice = 0
+            let mask = (1 << part.width) - 1
             if part.width > 0 {
-                guard let entry = books[part.master].decode(&bits) else { return nil }
+                guard let entry = books[part.master].decode(&bits) else { return false }
                 choice = entry
             }
             for _ in 0..<part.count {
-                guard let book = part.books[choice & (1 << part.width - 1)] else {
-                    heights.append(0)
-                    choice >>= part.width
-                    continue
-                }
+                let book = part.books[choice & mask]
                 choice >>= part.width
-                guard let height = books[book].decode(&bits) else { return nil }
-                heights.append(height)
-            }
-        }
-        guard bits.left >= 0 else { return nil }
-        return unwrapped(heights, range)
-    }
-
-    private func unwrapped(_ heights: [Int], _ range: Int) -> [Float] {
-        var values = heights, isUsed = [Bool](repeating: false, count: heights.count)
-        (isUsed[0], isUsed[1]) = (true, true)
-        for index in values.indices.dropFirst(2) {
-            let (low, high) = neighbors[index], change = heights[index]
-            let expected = Self.height(points[low], values[low], points[high], values[high], at: points[index])
-            values[index] = expected
-            guard change > 0 else { continue }
-            (isUsed[low], isUsed[high], isUsed[index]) = (true, true, true)
-            let above = range - expected, room = 2 * min(above, expected)
-            if change >= room {
-                values[index] = above > expected ? change : range - 1 - change
-            } else {
-                values[index] = change & 1 == 0 ? expected + change / 2 : expected - (change + 1) / 2
-            }
-            values[index] &= 0x7fff
-        }
-        return values.indices.map { isUsed[$0] ? Float(min(values[$0] * step, 255)) : -1 }
-    }
-
-    private static func height(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, at x: Int) -> Int {
-        let rise = abs(y1 - y0) * (x - x0) / (x1 - x0)
-        return y1 < y0 ? y0 - rise : y0 + rise
-    }
-
-    func apply(_ shape: [Float], to spectrum: inout [Float], count: Int) {
-        let levels = Self.levels
-        var x = 0, y = Int(shape[0])
-        for index in order.dropFirst() where shape[index] >= 0 {
-            let next = points[index], height = Int(shape[index]), width = next - x, base = (height - y) / width
-            let turn = height < y ? base - 1 : base + 1, rest = abs(height - y) - abs(base) * width
-            var level = y, error = 0
-            for place in x..<min(next, max(x, count)) {
-                spectrum[place] *= levels[level]
-                error += rest
-                if error >= width {
-                    error -= width
-                    level += turn
+                if book < 0 {
+                    values[count] = 0
                 } else {
-                    level += base
+                    guard let height = books[book].decode(&bits) else { return false }
+                    values[count] = height
                 }
+                count &+= 1
+            }
+        }
+        guard bits.left >= 0 else { return false }
+        var usedLow: UInt64 = 3
+        var usedHigh = false
+        for index in 2..<count {
+            let pair = neighbors[index]
+            let low = pair.low, high = pair.high, change = values[index]
+            let expected = Self.height(points[low], values[low], points[high], values[high], at: points[index])
+            if change <= 0 {
+                values[index] = expected
+                continue
+            }
+            if low < 64 { usedLow |= UInt64(1) &<< UInt64(low) } else { usedHigh = true }
+            if high < 64 { usedLow |= UInt64(1) &<< UInt64(high) } else { usedHigh = true }
+            if index < 64 { usedLow |= UInt64(1) &<< UInt64(index) } else { usedHigh = true }
+            let above = range &- expected, room = 2 &* min(above, expected)
+            let updated: Int
+            if change >= room {
+                updated = above > expected ? change : range &- 1 &- change
+            } else {
+                updated = change & 1 == 0 ? expected &+ (change >> 1) : expected &- ((change &+ 1) >> 1)
+            }
+            values[index] = updated & 0x7fff
+        }
+        for index in 0..<count {
+            let isUsed = index < 64 ? ((usedLow &>> UInt64(index)) & 1 != 0) : usedHigh
+            values[index] = isUsed ? min(values[index] &* step, 255) : -1
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func height(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, at x: Int) -> Int {
+        let rise = abs(y1 &- y0) &* (x &- x0) / (x1 &- x0)
+        return y1 < y0 ? y0 &- rise : y0 &+ rise
+    }
+
+    func apply(_ shape: [Int], to spectrum: inout [Float], count: Int) {
+        let levels = Self.levels
+        let order = order
+        let points = points
+        var x = 0, y = shape[0]
+        for orderIndex in 1..<order.count {
+            let index = order[orderIndex]
+            let height = shape[index]
+            guard height >= 0 else { continue }
+            let next = points[index], limit = min(next, max(x, count))
+            if height == y {
+                let gain = levels[y]
+                var place = x
+                while place < limit {
+                    spectrum[place] *= gain
+                    place &+= 1
+                }
+                x = next
+                continue
+            }
+            let width = next &- x, diff = height &- y
+            let base = diff / width
+            let turn = height < y ? base &- 1 : base &+ 1
+            let rest = abs(diff) &- abs(base) &* width
+            var level = y, error = 0
+            var place = x
+            while place < limit {
+                spectrum[place] *= levels[level]
+                error &+= rest
+                if error >= width {
+                    error &-= width
+                    level &+= turn
+                } else {
+                    level &+= base
+                }
+                place &+= 1
             }
             (x, y) = (next, height)
         }
-        for place in stride(from: x, to: count, by: 1) { spectrum[place] *= levels[y] }
+        let tail = levels[y]
+        var place = x
+        while place < count {
+            spectrum[place] *= tail
+            place &+= 1
+        }
     }
 }

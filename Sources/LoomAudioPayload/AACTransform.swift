@@ -25,6 +25,17 @@ struct AACTransform {
 
     static let long = AACTransform(size: 1024, divisor: 1024 * 32768)
     static let short = AACTransform(size: 128, divisor: 128 * 32768)
+    private static let cacheLock = NSLock()
+    private static var vorbisCache: [Int: AACTransform] = [:]
+
+    static func vorbis(size: Int) -> AACTransform {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let existing = vorbisCache[size] { return existing }
+        let made = AACTransform(size: size, divisor: 1)
+        vorbisCache[size] = made
+        return made
+    }
 
     private let twiddles: [Points]
     private let first: (Points, Points)

@@ -1,5 +1,30 @@
 import Foundation
 
+private enum VorbisWindows {
+    private static let lock = NSLock()
+    private static var cache: [Int: (rising: [SIMD4<Float>], falling: [SIMD4<Float>])] = [:]
+
+    static func pair(for size: Int) -> (rising: [SIMD4<Float>], falling: [SIMD4<Float>]) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = cache[size] { return existing }
+        let count = size / 8
+        let rising: [SIMD4<Float>] = (0..<count).map { place in
+            SIMD4((0..<4).map { lane in
+                let turn = sin(Double.pi * (Double(place * 4 + lane) + 0.5) / Double(size))
+                return Float(sin(Double.pi / 2 * turn * turn))
+            })
+        }
+        let falling: [SIMD4<Float>] = (0..<count).map { index in
+            let w = rising[count - 1 - index]
+            return SIMD4(w[3], w[2], w[1], w[0])
+        }
+        let pair = (rising, falling)
+        cache[size] = pair
+        return pair
+    }
+}
+
 struct VorbisHeader {
     static let magic = [1] + Array("vorbis".utf8)
 
@@ -54,17 +79,26 @@ struct VorbisDecoder {
     private let residues: [VorbisResidue]
     private let mappings: [VorbisMapping]
     private let modes: [(isLong: Bool, mapping: Int)]
-    private let windows: [[SIMD4<Float>]]
+    private let modeWidth: Int
+    private let windows: [(rising: [SIMD4<Float>], falling: [SIMD4<Float>])]
     private var transforms: [AACTransform]
     private var spectra: [[Float]]
     private var lanes: [SIMD4<Float>]
     private var wave: [SIMD4<Float>]
     private var tails: [[SIMD4<Float>]]
+    private var tailCounts: [Int]
+    private var floorScratch: [VorbisFloorScratch]
+    private var heard: [Bool]
+    private var residueJoined: [Float]
+    private var residueKinds: [Int]
+    private var residueEntries: [Int]
 
     init(_ header: VorbisHeader, _ bytes: [UInt8], setup: Range<Int>) throws {
         var bits = try VorbisHeader.open(bytes, setup, kind: 5), room = VorbisBook.room()
+        let bookCount = bits.read(8) + 1
         var books: [VorbisBook] = []
-        for _ in 0..<(bits.read(8) + 1) { books.append(try VorbisBook(&bits, room: &room)) }
+        books.reserveCapacity(bookCount)
+        for _ in 0..<bookCount { books.append(try VorbisBook(&bits, room: &room)) }
         for _ in 0..<(bits.read(6) + 1) { guard bits.read(16) == 0 else { throw LoomAudioPayloadError.badFormat } }
         let floors = try (0..<(bits.read(6) + 1)).map { _ in try VorbisFloor(&bits, books: books, sizes: header.sizes) }
         let residues = try (0..<(bits.read(6) + 1)).map { _ in try VorbisResidue(&bits, books: books) }
@@ -76,19 +110,20 @@ struct VorbisDecoder {
         }
         guard bits.flag(), bits.left >= 0 else { throw LoomAudioPayloadError.badFormat }
         (self.header, self.books, self.floors, self.residues, self.mappings) = (header, books, floors, residues, mappings)
-        windows = header.sizes.map { size in
-            (0..<(size / 8)).map { place in
-                SIMD4((0..<4).map { lane in
-                    let turn = sin(Double.pi * (Double(place * 4 + lane) + 0.5) / Double(size))
-                    return Float(sin(Double.pi / 2 * turn * turn))
-                })
-            }
-        }
-        transforms = header.sizes.map { AACTransform(size: $0 / 2, divisor: 1) }
-        spectra = [[Float]](repeating: [Float](repeating: 0, count: header.sizes[1] / 2), count: header.channels)
+        modeWidth = VorbisBits.width(modes.count - 1)
+        windows = header.sizes.map(VorbisWindows.pair(for:))
+        transforms = header.sizes.map { AACTransform.vorbis(size: $0 / 2) }
+        let maxHalf = header.sizes[1] / 2
+        spectra = [[Float]](repeating: [Float](repeating: 0, count: maxHalf), count: header.channels)
         lanes = [SIMD4<Float>](repeating: .zero, count: header.sizes[1] / 8)
         wave = [SIMD4<Float>](repeating: .zero, count: header.sizes[1] / 4)
-        tails = [[SIMD4<Float>]](repeating: [], count: header.channels)
+        tails = [[SIMD4<Float>]](repeating: [SIMD4<Float>](repeating: .zero, count: header.sizes[1] / 8), count: header.channels)
+        tailCounts = [Int](repeating: 0, count: header.channels)
+        floorScratch = [VorbisFloorScratch](repeating: VorbisFloorScratch(), count: header.channels)
+        heard = [Bool](repeating: false, count: header.channels)
+        residueJoined = [Float](repeating: 0, count: maxHalf * header.channels)
+        residueKinds = []
+        residueEntries = []
     }
 
     func size(_ bytes: [UInt8], _ packet: Range<Int>) throws -> Int {
@@ -96,8 +131,9 @@ struct VorbisDecoder {
         return header.sizes[try mode(&bits).isLong ? 1 : 0]
     }
 
+    @inline(__always)
     private func mode(_ bits: inout VorbisBits) throws -> (isLong: Bool, mapping: Int) {
-        let isSound = !bits.flag(), index = bits.read(VorbisBits.width(modes.count - 1))
+        let isSound = !bits.flag(), index = bits.read(modeWidth)
         guard isSound, modes.indices.contains(index), bits.left >= 0 else { throw LoomAudioPayloadError.badFormat }
         return modes[index]
     }
@@ -106,25 +142,40 @@ struct VorbisDecoder {
         var bits = VorbisBits(bytes, packet)
         let mode = try mode(&bits), mapping = mappings[mode.mapping], kind = mode.isLong ? 1 : 0, count = header.sizes[kind] / 2
         if mode.isLong { bits.skip(2) }
-        let shapes = mapping.floors.map { floors[$0].decode(&bits, books: books) }
-        var isHeard = shapes.map { $0 != nil }
-        for (magnitude, angle) in mapping.couples where isHeard[magnitude] || isHeard[angle] { (isHeard[magnitude], isHeard[angle]) = (true, true) }
-        for channel in spectra.indices { for index in 0..<count { spectra[channel][index] = 0 } }
-        for (channels, residue) in mapping.groups {
-            residues[residue].decode(&bits, books: books, into: &spectra, channels: channels, isHeard: isHeard, count: count)
+        let channelCount = header.channels
+        for channel in 0..<channelCount {
+            heard[channel] = floors[mapping.floors[channel]].decode(&bits, books: books, into: &floorScratch[channel])
         }
-        for (magnitude, angle) in mapping.couples.reversed() { separate(magnitude, angle, count) }
-        for (channel, shape) in shapes.enumerated() {
-            if let shape {
-                floors[mapping.floors[channel]].apply(shape, to: &spectra[channel], count: count)
-                for index in 0..<(count / 4) {
-                    lanes[index] = SIMD4(spectra[channel][index * 4], spectra[channel][index * 4 + 1], spectra[channel][index * 4 + 2], spectra[channel][index * 4 + 3])
+        for (magnitude, angle) in mapping.couples where heard[magnitude] || heard[angle] {
+            (heard[magnitude], heard[angle]) = (true, true)
+        }
+        for channel in 0..<channelCount where heard[channel] {
+            var spectrum: [Float] = []
+            swap(&spectrum, &spectra[channel])
+            for index in 0..<count { spectrum[index] = 0 }
+            swap(&spectrum, &spectra[channel])
+        }
+        for (channels, residue) in mapping.groups {
+            residues[residue].decode(&bits, books: books, into: &spectra, channels: channels, isHeard: heard, count: count,
+                                     joined: &residueJoined, kinds: &residueKinds, entries: &residueEntries)
+        }
+        for (magnitude, angle) in mapping.couples.reversed() {
+            if heard[magnitude] || heard[angle] { separate(magnitude, angle, count) }
+        }
+        let laneCount = count >> 2
+        for channel in 0..<channelCount {
+            if floorScratch[channel].active {
+                floors[mapping.floors[channel]].apply(&floorScratch[channel], to: &spectra[channel], count: count)
+                let spectrum = spectra[channel]
+                for index in 0..<laneCount {
+                    let base = index &<< 2
+                    lanes[index] = SIMD4(spectrum[base], spectrum[base &+ 1], spectrum[base &+ 2], spectrum[base &+ 3])
                 }
                 transforms[kind].inverse(lanes, at: 0, into: &wave)
             } else {
-                for index in 0..<(count / 2) { wave[index] = .zero }
+                for index in 0..<(count >> 1) { wave[index] = .zero }
             }
-            join(channel, count / 4, into: &planes[channel])
+            join(channel, count >> 2, into: &planes[channel])
         }
     }
 
@@ -132,28 +183,63 @@ struct VorbisDecoder {
         var left: [Float] = [], right: [Float] = []
         swap(&left, &spectra[magnitude])
         swap(&right, &spectra[angle])
-        for index in 0..<count {
-            let first = left[index], second = right[index], other = (first > 0) == (second > 0) ? first - second : first + second
-            left[index] = second > 0 ? first : other
-            right[index] = second > 0 ? other : first
+        var index = 0
+        let zero = SIMD4<Float>.zero
+        while index &+ 4 <= count {
+            let first = SIMD4(left[index], left[index &+ 1], left[index &+ 2], left[index &+ 3])
+            let second = SIMD4(right[index], right[index &+ 1], right[index &+ 2], right[index &+ 3])
+            let diff = first - second
+            let sum = first + second
+            let other = sum.replacing(with: diff, where: (first .> zero) .== (second .> zero))
+            let posSecond = second .> zero
+            let outLeft = other.replacing(with: first, where: posSecond)
+            let outRight = first.replacing(with: other, where: posSecond)
+            left[index] = outLeft[0]
+            left[index &+ 1] = outLeft[1]
+            left[index &+ 2] = outLeft[2]
+            left[index &+ 3] = outLeft[3]
+            right[index] = outRight[0]
+            right[index &+ 1] = outRight[1]
+            right[index &+ 2] = outRight[2]
+            right[index &+ 3] = outRight[3]
+            index &+= 4
         }
         swap(&left, &spectra[magnitude])
         swap(&right, &spectra[angle])
     }
 
     private mutating func join(_ channel: Int, _ half: Int, into plane: inout [Float]) {
-        let last = tails[channel].count
+        let last = tailCounts[channel]
         if last > 0 {
-            let shared = min(last, half), before = (last - shared) / 2, skipped = (half - shared) / 2, window = windows[shared == header.sizes[0] / 8 ? 0 : 1]
-            func append(_ values: SIMD4<Float>) { for lane in 0..<4 { plane.append(values[lane]) } }
-            for index in 0..<before { append(tails[channel][index]) }
-            for index in 0..<shared {
-                let falling = window[shared - 1 - index]
-                append(tails[channel][before + index] * SIMD4(falling[3], falling[2], falling[1], falling[0]) + wave[skipped + index] * window[index])
+            let shared = min(last, half), before = (last &- shared) >> 1, skipped = (half &- shared) >> 1
+            let pair = windows[shared == header.sizes[0] >> 3 ? 0 : 1]
+            let rising = pair.rising, falling = pair.falling
+            let tail = tails[channel]
+            let afterStart = skipped &+ shared
+            let totalVecs = before &+ shared &+ (half &- afterStart)
+            var out = plane.count
+            plane.append(contentsOf: repeatElement(0, count: totalVecs &<< 2))
+            for index in 0..<before {
+                let v = tail[index]
+                plane[out] = v[0]; plane[out &+ 1] = v[1]; plane[out &+ 2] = v[2]; plane[out &+ 3] = v[3]
+                out &+= 4
             }
-            for index in (skipped + shared)..<half { append(wave[index]) }
+            for index in 0..<shared {
+                let v = tail[before &+ index] * falling[index] + wave[skipped &+ index] * rising[index]
+                plane[out] = v[0]; plane[out &+ 1] = v[1]; plane[out &+ 2] = v[2]; plane[out &+ 3] = v[3]
+                out &+= 4
+            }
+            for index in afterStart..<half {
+                let v = wave[index]
+                plane[out] = v[0]; plane[out &+ 1] = v[1]; plane[out &+ 2] = v[2]; plane[out &+ 3] = v[3]
+                out &+= 4
+            }
         }
-        tails[channel] = Array(wave[half..<(2 * half)])
+        var tailBuf: [SIMD4<Float>] = []
+        swap(&tailBuf, &tails[channel])
+        for index in 0..<half { tailBuf[index] = wave[half &+ index] }
+        swap(&tailBuf, &tails[channel])
+        tailCounts[channel] = half
     }
 }
 
